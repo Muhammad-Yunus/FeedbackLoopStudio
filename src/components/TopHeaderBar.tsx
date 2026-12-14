@@ -78,9 +78,6 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
             <span className="text-[14px] font-semibold text-[#242424] whitespace-nowrap tracking-[-0.01em]">
               Feedback Loop Studio
             </span>
-            <span className="px-1.5 py-[1px] rounded-[4px] bg-[#E5E5E5] border border-[#D4D4D4] text-[10.5px] font-medium text-[#616161] whitespace-nowrap">
-              v1.4.0
-            </span>
           </div>
           <div className="text-[11px] text-[#616161] truncate">
             Projects <span className="mx-0.5">&gt;</span> {projectFilename}
