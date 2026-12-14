@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Dismiss16Regular } from '@fluentui/react-icons';
 import { BodePlotChart, StepResponseChart } from './StepBodeCharts';
+import { BLOCK_CATALOG } from '../data/defaultDiagram';
 import type { SolverMethod, StabilityAnalysis } from '../types/control';
 
 interface SettingsModalProps {
@@ -125,7 +126,7 @@ export const HelpModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       >
         <div className="h-[42px] px-4 bg-[#F3F3F3] border-b border-[#E0E0E0] flex items-center justify-between">
           <span className="text-[13.5px] font-semibold text-[#242424]">
-            ControlStudio Web v1.4.0 — Quick Guide
+            Feedback Loop Studio v1.4.0 — Quick Guide
           </span>
           <button
             type="button"
@@ -137,10 +138,10 @@ export const HelpModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
         </div>
         <div className="p-4 space-y-2.5 text-[12px] text-[#424242] leading-relaxed">
           <p>
-            <strong>Graph-Compiled Block Simulation:</strong> Drag any of the 37 control blocks from
-            the Block Library onto the canvas, hover over ports to draw orthogonal{' '}
-            <span className="text-[#0078D4] font-medium">#0078D4</span> signal wires, and click any
-            block or wire to inspect or modify physical parameters.
+            <strong>Graph-Compiled Block Simulation:</strong> Drag any of the {BLOCK_CATALOG.length}{' '}
+            control blocks from the Block Library onto the canvas, hover over ports to draw
+            orthogonal <span className="text-[#0078D4] font-medium">#0078D4</span> signal wires, and
+            click any block or wire to inspect or modify physical parameters.
           </p>
           <p>
             <strong>Nonlinear &amp; Linear Physics:</strong> Insert Saturation, Rate Limiter, Dead Zone,

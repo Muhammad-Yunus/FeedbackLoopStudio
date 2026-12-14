@@ -1,7 +1,26 @@
 import type { BlockCatalogItem, DiagramBlock, DiagramWire } from '../types/control';
 
+export const SOURCE_KINDS = new Set([
+  'step_input',
+  'ramp_input',
+  'sine_wave',
+  'pulse_generator',
+  'chirp_signal',
+  'noise',
+  'constant_source',
+  'doublet_input',
+]);
+
+export const SINK_KINDS = new Set([
+  'scope',
+  'bode_probe',
+  'webserial_out',
+  'pwm_dac_out',
+  'xy_phase_sink',
+]);
+
 export const BLOCK_CATALOG: BlockCatalogItem[] = [
-  // Sources (6)
+  // Sources (8)
   {
     kind: 'step_input',
     category: 'Sources',
@@ -31,11 +50,25 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { stepAmplitude: 1.0, frequency: 0.5, dutyCycle: 50 },
   },
   {
+    kind: 'doublet_input',
+    category: 'Sources',
+    label: 'Doublet Pulse',
+    defaultTitle: 'Doublet Pulse',
+    defaultParams: { stepAmplitude: 1.0, stepTime: 0.4, pulseWidth: 0.6 },
+  },
+  {
     kind: 'chirp_signal',
     category: 'Sources',
     label: 'Chirp Sweep',
     defaultTitle: 'Chirp Sweep',
     defaultParams: { stepAmplitude: 1.0, frequency: 0.3, freqEnd: 4.0 },
+  },
+  {
+    kind: 'constant_source',
+    category: 'Sources',
+    label: 'Constant Value C',
+    defaultTitle: 'Constant C',
+    defaultParams: { dcOffset: 1.0 },
   },
   {
     kind: 'noise',
@@ -45,7 +78,7 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { stepAmplitude: 1.0, noiseStd: 0.12, noiseSeed: 17 },
   },
 
-  // Continuous / Math (11)
+  // Continuous / Math (17)
   {
     kind: 'summing_point',
     category: 'Continuous / Math',
@@ -66,6 +99,13 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     label: 'Integrator 1/s',
     defaultTitle: 'Integrator 1/s',
     defaultParams: { gain: 1.0, initialCondition: 0 },
+  },
+  {
+    kind: 'integrator_antiwindup',
+    category: 'Continuous / Math',
+    label: 'Clamped Integrator',
+    defaultTitle: 'Anti-Windup 1/s',
+    defaultParams: { gain: 1.0, initialCondition: 0, satMin: -5, satMax: 5 },
   },
   {
     kind: 'derivative',
@@ -122,14 +162,49 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { cutoffFreq: 15 },
   },
   {
+    kind: 'highpass_filter',
+    category: 'Continuous / Math',
+    label: 'High-Pass Filter',
+    defaultTitle: 'High-Pass Filter',
+    defaultParams: { cutoffFreq: 4 },
+  },
+  {
+    kind: 'bandpass_filter',
+    category: 'Continuous / Math',
+    label: 'Band-Pass Filter',
+    defaultTitle: 'Band-Pass Filter',
+    defaultParams: { notchFreq: 10, qualityFactor: 3 },
+  },
+  {
     kind: 'notch_filter',
     category: 'Continuous / Math',
     label: 'Notch Filter',
     defaultTitle: 'Notch Filter',
     defaultParams: { notchFreq: 12, qualityFactor: 4 },
   },
+  {
+    kind: 'allpass_filter',
+    category: 'Continuous / Math',
+    label: 'All-Pass Phase Shift',
+    defaultTitle: 'All-Pass Shifter',
+    defaultParams: { cutoffFreq: 10 },
+  },
+  {
+    kind: 'bias_block',
+    category: 'Continuous / Math',
+    label: 'Bias / Offset (+b)',
+    defaultTitle: 'Bias (+b)',
+    defaultParams: { dcOffset: 0.2 },
+  },
+  {
+    kind: 'abs_block',
+    category: 'Continuous / Math',
+    label: 'Absolute Value |u|',
+    defaultTitle: 'Abs |u|',
+    defaultParams: {},
+  },
 
-  // Controllers (6)
+  // Controllers (11)
   {
     kind: 'pid_controller',
     category: 'Controllers',
@@ -159,6 +234,13 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { kp: 5.0, ki: 2.4, kd: 1.1, setpointWeightB: 0.75, setpointWeightC: 0.4, filterN: 80 },
   },
   {
+    kind: 'digital_pid',
+    category: 'Controllers',
+    label: 'Discrete PID (z-Domain)',
+    defaultTitle: 'Discrete PID(z)',
+    defaultParams: { kp: 4.5, ki: 2.1, kd: 0.8, sampleTime: 0.02, filterN: 80 },
+  },
+  {
     kind: 'lead_lag',
     category: 'Controllers',
     label: 'Lead-Lag Compensator',
@@ -172,14 +254,56 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultTitle: 'LQR Feedback',
     defaultParams: { lqrQ: 12, lqrR: 1.0, kp: 7.6, ki: 3.1, kd: 2.6 },
   },
+  {
+    kind: 'smith_predictor',
+    category: 'Controllers',
+    label: 'Smith Predictor',
+    defaultTitle: 'Smith Predictor',
+    defaultParams: { kp: 2.8, ki: 2.0, gain: 1.0, tau: 0.45, delayTau: 0.08 },
+  },
+  {
+    kind: 'sliding_mode',
+    category: 'Controllers',
+    label: 'Sliding Mode (SMC)',
+    defaultTitle: 'Sliding Mode',
+    defaultParams: { gain: 6.5, slidingLambda: 4.0, boundaryLayer: 0.25, filterN: 60 },
+  },
+  {
+    kind: 'bang_bang',
+    category: 'Controllers',
+    label: 'Bang-Bang / On-Off',
+    defaultTitle: 'Bang-Bang Relay',
+    defaultParams: { satMax: 6.0, satMin: -6.0, deadband: 0.05 },
+  },
+  {
+    kind: 'feedforward_gain',
+    category: 'Controllers',
+    label: 'Feedforward Gain (FF)',
+    defaultTitle: 'Feedforward FF',
+    defaultParams: { gain: 1.2 },
+  },
 
-  // Plant / Actuators (9)
+  // Plant / Actuators (14)
   {
     kind: 'plant_tf',
     category: 'Plant / Actuators',
     label: 'Transfer Fcn G(s)',
     defaultTitle: 'Plant G(s)',
     defaultParams: { num: [1], den: [1, 2, 4] },
+  },
+  {
+    kind: 'first_order_delay',
+    category: 'Plant / Actuators',
+    label: 'FOPDT Process Plant',
+    defaultTitle: 'FOPDT Plant',
+    defaultParams: { gain: 1.5, tau: 0.45, delayTau: 0.08 },
+  },
+  {
+    kind: 'double_integrator',
+    category: 'Plant / Actuators',
+    label: 'Double Integrator 1/s²',
+    defaultTitle: 'Double Int 1/s²',
+    defaultParams: { gain: 1.0 },
   },
   {
     kind: 'dc_motor',
@@ -194,6 +318,13 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
       motorKt: 0.5,
       motorKe: 0.5,
     },
+  },
+  {
+    kind: 'rlc_circuit',
+    category: 'Plant / Actuators',
+    label: 'Series RLC Circuit',
+    defaultTitle: 'RLC Plant',
+    defaultParams: { motorR: 2.0, motorL: 0.5, capC: 0.25 },
   },
   {
     kind: 'mass_spring_damper',
@@ -231,6 +362,20 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { deadband: 0.15 },
   },
   {
+    kind: 'backlash',
+    category: 'Plant / Actuators',
+    label: 'Gear Backlash',
+    defaultTitle: 'Gear Backlash',
+    defaultParams: { deadband: 0.12 },
+  },
+  {
+    kind: 'hysteresis_relay',
+    category: 'Plant / Actuators',
+    label: 'Hysteresis Schmitt',
+    defaultTitle: 'Hysteresis Relay',
+    defaultParams: { deadband: 0.2, satMin: -4, satMax: 4 },
+  },
+  {
     kind: 'quantizer',
     category: 'Plant / Actuators',
     label: 'Quantizer (ADC/DAC)',
@@ -245,7 +390,7 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { sampleTime: 0.04 },
   },
 
-  // Sinks / HIL IO (5)
+  // Sinks / HIL IO (7)
   {
     kind: 'scope',
     category: 'Sinks / HIL IO',
@@ -275,10 +420,24 @@ export const BLOCK_CATALOG: BlockCatalogItem[] = [
     defaultParams: { hilChannel: 1 },
   },
   {
+    kind: 'pwm_dac_out',
+    category: 'Sinks / HIL IO',
+    label: 'PWM / DAC Output',
+    defaultTitle: 'PWM / DAC Out',
+    defaultParams: { hilChannel: 1, satMin: 0, satMax: 100 },
+  },
+  {
     kind: 'bode_probe',
     category: 'Sinks / HIL IO',
     label: 'Bode Probe',
     defaultTitle: 'Bode Probe',
+    defaultParams: {},
+  },
+  {
+    kind: 'xy_phase_sink',
+    category: 'Sinks / HIL IO',
+    label: 'Phase Portrait Probe',
+    defaultTitle: 'Phase Probe',
     defaultParams: {},
   },
 ];

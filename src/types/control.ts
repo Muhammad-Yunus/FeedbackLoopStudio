@@ -6,17 +6,20 @@ export type BlockCategory =
   | 'Sinks / HIL IO';
 
 export type BlockKind =
-  // Sources
+  // Sources (8)
   | 'step_input'
   | 'ramp_input'
   | 'sine_wave'
   | 'pulse_generator'
   | 'chirp_signal'
   | 'noise'
-  // Continuous / Math
+  | 'constant_source'
+  | 'doublet_input'
+  // Continuous / Math (17)
   | 'summing_point'
   | 'gain'
   | 'integrator'
+  | 'integrator_antiwindup'
   | 'derivative'
   | 'transfer_function'
   | 'first_order'
@@ -24,30 +27,47 @@ export type BlockKind =
   | 'state_space'
   | 'transport_delay'
   | 'lowpass_filter'
+  | 'highpass_filter'
+  | 'bandpass_filter'
   | 'notch_filter'
-  // Controllers
+  | 'allpass_filter'
+  | 'abs_block'
+  | 'bias_block'
+  // Controllers (11)
   | 'pid_controller'
   | 'pi_controller'
   | 'pd_controller'
   | 'pid_2dof'
+  | 'digital_pid'
   | 'lead_lag'
   | 'lqr'
-  // Plant / Actuators
+  | 'bang_bang'
+  | 'sliding_mode'
+  | 'smith_predictor'
+  | 'feedforward_gain'
+  // Plant / Actuators (14)
   | 'plant_tf'
+  | 'first_order_delay'
+  | 'double_integrator'
   | 'dc_motor'
+  | 'rlc_circuit'
   | 'mass_spring_damper'
   | 'inverted_pendulum'
   | 'saturation'
   | 'rate_limiter'
   | 'dead_zone'
+  | 'backlash'
+  | 'hysteresis_relay'
   | 'quantizer'
   | 'zoh'
-  // Sinks / HIL IO
+  // Sinks / HIL IO (7)
   | 'scope'
   | 'sensor'
   | 'webserial_out'
   | 'webserial_in'
-  | 'bode_probe';
+  | 'bode_probe'
+  | 'pwm_dac_out'
+  | 'xy_phase_sink';
 
 export interface BlockParams {
   // Sources
@@ -58,6 +78,7 @@ export interface BlockParams {
   freqEnd?: number;
   dcOffset?: number;
   dutyCycle?: number;
+  pulseWidth?: number;
   noiseStd?: number;
   noiseSeed?: number;
 
@@ -68,6 +89,7 @@ export interface BlockParams {
   gain?: number;
   initialCondition?: number;
   tau?: number; // time constant or transport delay (s)
+  delayTau?: number; // dead time for FOPDT / Smith Predictor (s)
   wn?: number; // natural freq (rad/s)
   zeta?: number; // damping ratio
   cutoffFreq?: number; // rad/s
@@ -85,6 +107,8 @@ export interface BlockParams {
   pole?: number;
   lqrQ?: number;
   lqrR?: number;
+  slidingLambda?: number;
+  boundaryLayer?: number;
 
   // Transfer function / Plant / Sensor (descending powers of s)
   num?: number[];
@@ -97,13 +121,14 @@ export interface BlockParams {
   ssD?: number;
 
   // Physical Plants
-  // DC Motor
+  // DC Motor & RLC
   motorR?: number;
   motorL?: number;
   motorJ?: number;
   motorB?: number;
   motorKt?: number;
   motorKe?: number;
+  capC?: number;
   // Mass-Spring-Damper
   mass?: number;
   dampingC?: number;

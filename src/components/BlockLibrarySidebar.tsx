@@ -52,6 +52,18 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
           <path d="M2 11H5L14 3" stroke="#616161" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       );
+    case 'constant_source':
+      return (
+        <span className="text-[10px] font-semibold text-[#616161] font-mono-code w-4 text-center shrink-0">
+          C
+        </span>
+      );
+    case 'doublet_input':
+      return (
+        <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
+          <path d="M1.5 7H4.5V2.5H8V11.5H11.5V7H14.5" stroke="#616161" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
     case 'sine_wave':
       return (
         <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
@@ -86,6 +98,7 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
     case 'transfer_function':
     case 'plant_tf':
     case 'first_order':
+    case 'first_order_delay':
     case 'second_order':
       return (
         <span className="text-[9.5px] font-semibold text-[#616161] font-mono-code w-4 text-center shrink-0">
@@ -106,15 +119,23 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
         </svg>
       );
     case 'gain':
+    case 'feedforward_gain':
       return (
         <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
           <path d="M3 2.5L13 7L3 11.5V2.5Z" stroke="#616161" strokeWidth="1.2" strokeLinejoin="round" />
         </svg>
       );
     case 'integrator':
+    case 'integrator_antiwindup':
       return (
         <span className="text-[10px] font-semibold text-[#616161] font-mono-code w-4 text-center shrink-0">
           1/s
+        </span>
+      );
+    case 'double_integrator':
+      return (
+        <span className="text-[9.5px] font-semibold text-[#616161] font-mono-code w-4 text-center shrink-0">
+          1/s²
         </span>
       );
     case 'derivative':
@@ -123,12 +144,35 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
           du
         </span>
       );
+    case 'abs_block':
+      return (
+        <span className="text-[9.5px] font-semibold text-[#616161] font-mono-code w-4 text-center shrink-0">
+          |u|
+        </span>
+      );
+    case 'bias_block':
+      return (
+        <span className="text-[9.5px] font-semibold text-[#616161] font-mono-code w-4 text-center shrink-0">
+          +b
+        </span>
+      );
     case 'lowpass_filter':
+    case 'highpass_filter':
+    case 'bandpass_filter':
     case 'notch_filter':
+    case 'allpass_filter':
       return (
         <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
           <path
-            d={kind === 'notch_filter' ? 'M2 4H5.5L8 10.5L10.5 4H14' : 'M2 4.5H7C9.5 4.5 11.5 6.5 14 10'}
+            d={
+              kind === 'notch_filter'
+                ? 'M2 4H5.5L8 10.5L10.5 4H14'
+                : kind === 'highpass_filter'
+                  ? 'M2 10C4.5 6.5 6.5 4.5 9 4.5H14'
+                  : kind === 'bandpass_filter'
+                    ? 'M2 10.5H5L8 3.5L11 10.5H14'
+                    : 'M2 4.5H7C9.5 4.5 11.5 6.5 14 10'
+            }
             stroke="#616161"
             strokeWidth="1.3"
             strokeLinecap="round"
@@ -140,9 +184,16 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
     case 'pi_controller':
     case 'pd_controller':
     case 'pid_2dof':
+    case 'digital_pid':
       return (
         <span className="text-[8.5px] font-bold text-[#242424] border border-[#D1D1D1] rounded-[3px] px-0.5 leading-tight shrink-0">
-          {kind === 'pi_controller' ? 'PI' : kind === 'pd_controller' ? 'PD' : 'PID'}
+          {kind === 'pi_controller'
+            ? 'PI'
+            : kind === 'pd_controller'
+              ? 'PD'
+              : kind === 'digital_pid'
+                ? 'PIDz'
+                : 'PID'}
         </span>
       );
     case 'lead_lag':
@@ -152,12 +203,15 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
         </svg>
       );
     case 'lqr':
+    case 'smith_predictor':
+    case 'sliding_mode':
       return (
-        <span className="text-[8.5px] font-bold text-[#0078D4] border border-[#CBE2F7] rounded-[3px] px-0.5 leading-tight shrink-0">
-          LQR
+        <span className="text-[8px] font-bold text-[#0078D4] border border-[#CBE2F7] rounded-[3px] px-0.5 leading-tight shrink-0">
+          {kind === 'lqr' ? 'LQR' : kind === 'sliding_mode' ? 'SMC' : 'SP'}
         </span>
       );
     case 'dc_motor':
+    case 'rlc_circuit':
     case 'mass_spring_damper':
     case 'inverted_pendulum':
       return (
@@ -169,13 +223,20 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
     case 'saturation':
     case 'rate_limiter':
     case 'dead_zone':
+    case 'backlash':
+    case 'hysteresis_relay':
+    case 'bang_bang':
       return (
         <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
           <path
             d={
               kind === 'dead_zone'
                 ? 'M2 11L6 7H10L14 3'
-                : 'M2.5 10.5H5.5L10.5 3.5H13.5'
+                : kind === 'hysteresis_relay' || kind === 'backlash'
+                  ? 'M2 10H6.5V4H14M2 10H9.5V4'
+                  : kind === 'bang_bang'
+                    ? 'M2 10.5H8V3.5H14'
+                    : 'M2.5 10.5H5.5L10.5 3.5H13.5'
             }
             stroke="#616161"
             strokeWidth="1.3"
@@ -192,6 +253,7 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
         </svg>
       );
     case 'scope':
+    case 'xy_phase_sink':
       return (
         <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
           <rect x="2" y="2.5" width="12" height="9" rx="1.5" stroke="#616161" strokeWidth="1.2" />
@@ -206,6 +268,7 @@ function BlockMiniGlyph({ kind }: { kind: BlockCatalogItem['kind'] }) {
       );
     case 'webserial_out':
     case 'webserial_in':
+    case 'pwm_dac_out':
       return (
         <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
           <circle cx="8" cy="7" r="1.5" fill="#616161" />

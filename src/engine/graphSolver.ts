@@ -8,6 +8,7 @@ import {
   polySub,
   trimLeadingZeros,
 } from './controlMath';
+import { SOURCE_KINDS, SINK_KINDS } from '../data/defaultDiagram';
 import type {
   DiagramBlock,
   DiagramWire,
@@ -121,20 +122,32 @@ interface BlockRuntime {
   mode:
     | 'lti'
     | 'pid'
+    | 'digital_pid'
+    | 'smith_predictor'
+    | 'sliding_mode'
+    | 'bang_bang'
+    | 'integrator_antiwindup'
     | 'derivative'
+    | 'fopdt'
     | 'saturation'
     | 'rate_limiter'
     | 'dead_zone'
+    | 'backlash'
+    | 'hysteresis_relay'
     | 'quantizer'
     | 'zoh'
     | 'delay'
+    | 'abs_block'
+    | 'bias_block'
+    | 'pwm_dac_out'
     | 'passthrough';
   ss?: CanonicalStateSpace;
+  modelSs?: CanonicalStateSpace;
   // PID / Derivative states
   integral: number;
   derivState: number;
   prevInput: number;
-  // Rate limiter / ZOH / Delay states
+  // Rate limiter / ZOH / Delay / Backlash / Hysteresis states
   lastOutput: number;
   lastSampleTime: number;
   delayBuffer: number[];
@@ -161,18 +174,60 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
     case 'pid_2dof':
     case 'lqr':
       return { ...base, mode: 'pid' };
+    case 'digital_pid':
+      return { ...base, mode: 'digital_pid' };
+    case 'smith_predictor': {
+      const k = block.params.gain ?? 1.0;
+      const tau = Math.max(0.01, block.params.tau ?? 0.45);
+      const td = Math.max(0, block.params.delayTau ?? 0.08);
+      const len = Math.max(1, Math.round(td / dt));
+      return {
+        ...base,
+        mode: 'smith_predictor',
+        modelSs: buildCanonicalSS([k], [tau, 1]),
+        delayBuffer: new Array(len).fill(0),
+      };
+    }
+    case 'sliding_mode':
+      return { ...base, mode: 'sliding_mode' };
+    case 'bang_bang':
+      return { ...base, mode: 'bang_bang', lastOutput: block.params.satMax ?? 6.0 };
+    case 'integrator_antiwindup':
+      return { ...base, mode: 'integrator_antiwindup' };
     case 'derivative':
       return { ...base, mode: 'derivative' };
+    case 'first_order_delay': {
+      const k = block.params.gain ?? 1.5;
+      const tau = Math.max(0.01, block.params.tau ?? 0.45);
+      const td = Math.max(0, block.params.delayTau ?? 0.08);
+      const len = Math.max(1, Math.round(td / dt));
+      return {
+        ...base,
+        mode: 'fopdt',
+        ss: buildCanonicalSS([k], [tau, 1]),
+        delayBuffer: new Array(len).fill(0),
+      };
+    }
     case 'saturation':
       return { ...base, mode: 'saturation' };
     case 'rate_limiter':
       return { ...base, mode: 'rate_limiter' };
     case 'dead_zone':
       return { ...base, mode: 'dead_zone' };
+    case 'backlash':
+      return { ...base, mode: 'backlash' };
+    case 'hysteresis_relay':
+      return { ...base, mode: 'hysteresis_relay', lastOutput: block.params.satMin ?? -4 };
     case 'quantizer':
       return { ...base, mode: 'quantizer' };
     case 'zoh':
       return { ...base, mode: 'zoh' };
+    case 'abs_block':
+      return { ...base, mode: 'abs_block' };
+    case 'bias_block':
+      return { ...base, mode: 'bias_block' };
+    case 'pwm_dac_out':
+      return { ...base, mode: 'pwm_dac_out' };
     case 'transport_delay': {
       const tau = Math.max(0, block.params.tau ?? 0.05);
       const len = Math.max(1, Math.round(tau / dt));
@@ -186,6 +241,7 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
     case 'bode_probe':
     case 'webserial_out':
     case 'webserial_in':
+    case 'xy_phase_sink':
     case 'summing_point':
       return { ...base, mode: 'passthrough' };
     default: {
@@ -205,6 +261,11 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
     case 'lti':
       return rt.ss ? evalCanonicalOutput(rt.ss, inputVal) : inputVal;
 
+    case 'fopdt': {
+      const delayedIn = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
+      return rt.ss ? evalCanonicalOutput(rt.ss, delayedIn) : delayedIn;
+    }
+
     case 'pid': {
       const isPI = rt.block.kind === 'pi_controller';
       const isPD = rt.block.kind === 'pd_controller';
@@ -221,14 +282,61 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
         kd = p.kd ?? 0.75 * s;
       }
       const N = Math.max(10, p.filterN ?? 80);
-      // 2-DOF setpoint weighting (defaults b=1, c=1 -> standard 1-DOF PID)
       const b = rt.block.kind === 'pid_2dof' ? p.setpointWeightB ?? 0.8 : 1.0;
       const c = rt.block.kind === 'pid_2dof' ? p.setpointWeightC ?? 0.5 : 1.0;
-      const yMeas = rRef - inputVal; // since e = r - y
+      const yMeas = rRef - inputVal;
       const ep = b * rRef - yMeas;
       const ed = c * rRef - yMeas;
       const derivTerm = kd * N * (ed - rt.derivState);
       return kp * ep + ki * rt.integral + derivTerm;
+    }
+
+    case 'digital_pid': {
+      const ts = Math.max(dt, p.sampleTime ?? 0.02);
+      if (t - rt.lastSampleTime >= ts - 1e-9) {
+        const kp = p.kp ?? 4.5;
+        const ki = p.ki ?? 2.1;
+        const kd = p.kd ?? 0.8;
+        const deriv = (inputVal - rt.prevInput) / ts;
+        return kp * inputVal + ki * rt.integral + kd * deriv;
+      }
+      return rt.lastOutput;
+    }
+
+    case 'smith_predictor': {
+      // Internal dead-time compensation: e_eff = e - (y_model_undelayed - y_model_delayed)
+      const kp = p.kp ?? 2.8;
+      const ki = p.ki ?? 2.0;
+      const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, rt.lastOutput) : 0;
+      const yDelayed = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
+      const ePred = inputVal - (yModel - yDelayed);
+      return kp * ePred + ki * rt.integral;
+    }
+
+    case 'sliding_mode': {
+      const kSmc = p.gain ?? 6.5;
+      const lambda = p.slidingLambda ?? 4.0;
+      const phi = Math.max(0.02, p.boundaryLayer ?? 0.25);
+      const N = Math.max(10, p.filterN ?? 60);
+      const edot = N * (inputVal - rt.derivState);
+      const surface = lambda * inputVal + edot;
+      return kSmc * Math.tanh(surface / phi);
+    }
+
+    case 'bang_bang': {
+      const hi = p.satMax ?? 6.0;
+      const lo = p.satMin ?? -6.0;
+      const hys = Math.max(0, p.deadband ?? 0.05);
+      if (inputVal > hys) return hi;
+      if (inputVal < -hys) return lo;
+      return rt.lastOutput;
+    }
+
+    case 'integrator_antiwindup': {
+      const k = p.gain ?? 1.0;
+      const lo = p.satMin ?? -5;
+      const hi = p.satMax ?? 5;
+      return Math.max(lo, Math.min(hi, k * rt.integral));
     }
 
     case 'derivative': {
@@ -247,6 +355,22 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
       const db = Math.max(0, p.deadband ?? 0.15);
       if (Math.abs(inputVal) <= db) return 0;
       return inputVal > 0 ? inputVal - db : inputVal + db;
+    }
+
+    case 'backlash': {
+      const halfGap = Math.max(0, p.deadband ?? 0.12);
+      if (inputVal - rt.lastOutput > halfGap) return inputVal - halfGap;
+      if (inputVal - rt.lastOutput < -halfGap) return inputVal + halfGap;
+      return rt.lastOutput;
+    }
+
+    case 'hysteresis_relay': {
+      const th = Math.max(0.01, p.deadband ?? 0.2);
+      const hi = p.satMax ?? 4;
+      const lo = p.satMin ?? -4;
+      if (inputVal >= th) return hi;
+      if (inputVal <= -th) return lo;
+      return rt.lastOutput;
     }
 
     case 'rate_limiter': {
@@ -268,6 +392,18 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
         return inputVal;
       }
       return rt.lastOutput;
+    }
+
+    case 'abs_block':
+      return Math.abs(inputVal);
+
+    case 'bias_block':
+      return inputVal + (p.dcOffset ?? 0.2);
+
+    case 'pwm_dac_out': {
+      const lo = p.satMin ?? 0;
+      const hi = p.satMax ?? 100;
+      return Math.max(lo, Math.min(hi, inputVal));
     }
 
     case 'delay': {
@@ -296,14 +432,71 @@ function advanceBlockRuntime(
       rt.lastOutput = outputVal;
       break;
 
+    case 'fopdt': {
+      const delayedIn = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
+      if (rt.delayBuffer.length > 0) {
+        rt.delayBuffer[rt.delayWriteIdx] = inputVal;
+        rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
+      }
+      if (rt.ss) stepCanonicalSS(rt.ss, delayedIn, dt, solver);
+      rt.lastOutput = outputVal;
+      break;
+    }
+
     case 'pid': {
       const N = Math.max(10, p.filterN ?? 80);
       const c = rt.block.kind === 'pid_2dof' ? p.setpointWeightC ?? 0.5 : 1.0;
       const yMeas = rRef - inputVal;
       const ed = c * rRef - yMeas;
-      // Trapezoidal integration + exponential filter update for derivative
       rt.integral += 0.5 * (inputVal + rt.prevInput) * dt;
       rt.derivState += (ed - rt.derivState) * (1 - Math.exp(-N * dt));
+      rt.prevInput = inputVal;
+      rt.lastOutput = outputVal;
+      break;
+    }
+
+    case 'digital_pid': {
+      const ts = Math.max(dt, p.sampleTime ?? 0.02);
+      if (t - rt.lastSampleTime >= ts - 1e-9) {
+        rt.integral += inputVal * ts;
+        rt.prevInput = inputVal;
+        rt.lastOutput = outputVal;
+        rt.lastSampleTime = t;
+      }
+      break;
+    }
+
+    case 'smith_predictor': {
+      const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, outputVal) : 0;
+      const yDelayed = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
+      const ePred = inputVal - (yModel - yDelayed);
+      rt.integral += ePred * dt;
+      if (rt.delayBuffer.length > 0) {
+        rt.delayBuffer[rt.delayWriteIdx] = yModel;
+        rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
+      }
+      if (rt.modelSs) stepCanonicalSS(rt.modelSs, outputVal, dt, solver);
+      rt.lastOutput = outputVal;
+      break;
+    }
+
+    case 'sliding_mode': {
+      const N = Math.max(10, p.filterN ?? 60);
+      rt.derivState += (inputVal - rt.derivState) * (1 - Math.exp(-N * dt));
+      rt.lastOutput = outputVal;
+      break;
+    }
+
+    case 'integrator_antiwindup': {
+      const k = p.gain ?? 1.0;
+      const lo = p.satMin ?? -5;
+      const hi = p.satMax ?? 5;
+      const nextInt = rt.integral + 0.5 * (inputVal + rt.prevInput) * dt;
+      const nextOut = k * nextInt;
+      // Conditional integration clamping (stop integrating when saturated & driving further)
+      if (!((nextOut > hi && inputVal > 0) || (nextOut < lo && inputVal < 0))) {
+        rt.integral = nextInt;
+      }
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
@@ -319,7 +512,13 @@ function advanceBlockRuntime(
     case 'rate_limiter':
     case 'saturation':
     case 'dead_zone':
+    case 'backlash':
+    case 'hysteresis_relay':
+    case 'bang_bang':
     case 'quantizer':
+    case 'abs_block':
+    case 'bias_block':
+    case 'pwm_dac_out':
       rt.lastOutput = outputVal;
       break;
 
@@ -354,6 +553,15 @@ function evalSourceSignal(block: DiagramBlock | undefined, t: number): number {
       const slope = p.rampSlope ?? 0.5;
       return t >= t0 ? slope * (t - t0) : 0;
     }
+    case 'constant_source':
+      return p.dcOffset ?? 1.0;
+    case 'doublet_input': {
+      const t0 = p.stepTime ?? 0.4;
+      const w = Math.max(0.05, p.pulseWidth ?? 0.6);
+      if (t >= t0 && t < t0 + w) return amp;
+      if (t >= t0 + w && t < t0 + 2 * w) return -amp;
+      return 0;
+    }
     case 'sine_wave': {
       const f = p.frequency ?? 1.0;
       const offset = p.dcOffset ?? 0;
@@ -375,7 +583,6 @@ function evalSourceSignal(block: DiagramBlock | undefined, t: number): number {
     case 'noise': {
       const std = p.noiseStd ?? 0.12;
       const seed = p.noiseSeed ?? 17;
-      // Deterministic pseudo-Gaussian band-limited signal
       const n1 = Math.sin(t * 73.1 + seed) * Math.cos(t * 131.7 + seed * 0.5);
       const n2 = Math.sin(t * 211.3 + seed * 1.7);
       return amp + std * (0.65 * n1 + 0.35 * n2);
@@ -384,17 +591,6 @@ function evalSourceSignal(block: DiagramBlock | undefined, t: number): number {
       return amp;
   }
 }
-
-const SOURCE_KINDS = new Set([
-  'step_input',
-  'ramp_input',
-  'sine_wave',
-  'pulse_generator',
-  'chirp_signal',
-  'noise',
-]);
-
-const SINK_KINDS = new Set(['scope', 'bode_probe', 'webserial_out']);
 
 /**
  * Compile block diagram graph (blocks + wires) into forward/feedback chains,
@@ -503,7 +699,15 @@ export function analyzeDiagramGraph(
   // Fallback if user deleted all wires temporarily: use canonical blocks on canvas
   const pidBlock =
     forwardActive.find((b) =>
-      ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'lqr'].includes(b.kind)
+      [
+        'pid_controller',
+        'pi_controller',
+        'pd_controller',
+        'pid_2dof',
+        'digital_pid',
+        'smith_predictor',
+        'lqr',
+      ].includes(b.kind)
     ) ?? blocks.find((b) => b.kind === 'pid_controller');
   const plantBlock =
     [...forwardActive]
@@ -511,7 +715,10 @@ export function analyzeDiagramGraph(
       .find((b) =>
         [
           'plant_tf',
+          'first_order_delay',
+          'double_integrator',
           'dc_motor',
+          'rlc_circuit',
           'mass_spring_damper',
           'inverted_pendulum',
           'transfer_function',
@@ -616,7 +823,14 @@ export function analyzeDiagramGraph(
       fwdInputs.push(sig);
       const out = evalBlockOutput(rt, sig, r, t, actualDt);
       fwdOutputs.push(out);
-      if (rt.mode === 'pid' || rt.block.kind === 'lead_lag') {
+      if (
+        rt.mode === 'pid' ||
+        rt.mode === 'digital_pid' ||
+        rt.mode === 'smith_predictor' ||
+        rt.mode === 'sliding_mode' ||
+        rt.mode === 'bang_bang' ||
+        rt.block.kind === 'lead_lag'
+      ) {
         ctrlSignal = out;
       }
       sig = Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0;
@@ -806,7 +1020,9 @@ export function autoTuneDiagram(
     for (const ki of kiGrid) {
       for (const kd of kdGrid) {
         const testBlocks = blocks.map((b) =>
-          ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof'].includes(b.kind)
+          ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid', 'smith_predictor'].includes(
+            b.kind
+          )
             ? { ...b, params: { ...b.params, kp, ki, kd } }
             : b
         );
@@ -824,7 +1040,9 @@ export function autoTuneDiagram(
   }
 
   const finalBlocks = blocks.map((b) =>
-    ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof'].includes(b.kind)
+    ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid', 'smith_predictor'].includes(
+      b.kind
+    )
       ? { ...b, params: { ...b.params, ...best } }
       : b
   );

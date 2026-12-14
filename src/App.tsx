@@ -17,6 +17,8 @@ import {
   BLOCK_CATALOG,
   DEFAULT_BLOCKS,
   DEFAULT_WIRES,
+  SINK_KINDS,
+  SOURCE_KINDS,
   type ProjectPreset,
 } from './data/defaultDiagram';
 import {
@@ -254,7 +256,15 @@ export default function App() {
       setAiCustomSummary(null);
       setBlocks((prev) =>
         prev.map((blk) =>
-          ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'lqr'].includes(blk.kind)
+          [
+            'pid_controller',
+            'pi_controller',
+            'pd_controller',
+            'pid_2dof',
+            'digital_pid',
+            'smith_predictor',
+            'lqr',
+          ].includes(blk.kind)
             ? { ...blk, params: { ...blk.params, [field]: value } }
             : blk
         )
@@ -297,7 +307,9 @@ export default function App() {
     const tuned = autoTuneDiagram(blocks, wires, solver);
     setBlocks((prev) =>
       prev.map((blk) =>
-        ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof'].includes(blk.kind)
+        ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid'].includes(
+          blk.kind
+        )
           ? {
               ...blk,
               params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
@@ -419,10 +431,8 @@ export default function App() {
       y: ny,
       width: isCircle ? 36 : 132,
       height: isCircle ? 36 : 64,
-      hasInPort: !['step_input', 'ramp_input', 'sine_wave', 'pulse_generator', 'chirp_signal', 'noise'].includes(
-        item.kind
-      ),
-      hasOutPort: !['scope', 'bode_probe', 'webserial_out'].includes(item.kind),
+      hasInPort: !SOURCE_KINDS.has(item.kind),
+      hasOutPort: !SINK_KINDS.has(item.kind),
       hasMinusPort: isCircle,
       params: { ...item.defaultParams },
     };
@@ -649,7 +659,9 @@ export default function App() {
         onApplyRecommended={(newKp, newKi, newKd, summary) => {
           setBlocks((prev) =>
             prev.map((blk) =>
-              ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof'].includes(blk.kind)
+              ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid'].includes(
+                blk.kind
+              )
                 ? { ...blk, params: { ...blk.params, kp: newKp, ki: newKi, kd: newKd } }
                 : blk
             )

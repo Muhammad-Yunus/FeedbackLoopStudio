@@ -52,13 +52,19 @@ const TF_RENDER_KINDS = new Set([
   'plant_tf',
   'transfer_function',
   'dc_motor',
+  'rlc_circuit',
   'mass_spring_damper',
   'inverted_pendulum',
   'first_order',
+  'first_order_delay',
+  'double_integrator',
   'second_order',
   'lead_lag',
   'lowpass_filter',
+  'highpass_filter',
+  'bandpass_filter',
   'notch_filter',
+  'allpass_filter',
   'state_space',
   'derivative',
 ]);
@@ -720,6 +726,20 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </div>
                 )}
 
+                {block.kind === 'constant_source' && (
+                  <span className="text-[12.5px] font-semibold text-[#0078D4] font-mono-code">
+                    C={(block.params.dcOffset ?? 1).toFixed(1)}
+                  </span>
+                )}
+
+                {block.kind === 'doublet_input' && (
+                  <div className="mr-2 w-[44px] h-[34px] border-l border-b border-[#BDBDBD] flex items-center justify-center">
+                    <svg width="36" height="26" viewBox="0 0 36 26" fill="none">
+                      <path d="M2 13H9V4H18V22H27V13H34" stroke="#0078D4" strokeWidth="2" strokeLinejoin="round" />
+                    </svg>
+                  </div>
+                )}
+
                 {block.kind === 'sine_wave' && (
                   <svg width="40" height="26" viewBox="0 0 40 26" fill="none">
                     <path d="M3 13C8 2 14 2 20 13C26 24 32 24 37 13" stroke="#0078D4" strokeWidth="2" strokeLinecap="round" />
@@ -748,6 +768,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   block.kind === 'pi_controller' ||
                   block.kind === 'pd_controller' ||
                   block.kind === 'pid_2dof' ||
+                  block.kind === 'digital_pid' ||
+                  block.kind === 'smith_predictor' ||
                   block.kind === 'lqr') && (
                   <div className="w-[64px] h-[32px] border-l border-b border-[#C6C6C6] flex items-center justify-center">
                     <svg width="58" height="28" viewBox="0 0 58 28" fill="none">
@@ -763,6 +785,18 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </div>
                 )}
 
+                {block.kind === 'sliding_mode' && (
+                  <span className="text-[11px] font-mono-code font-semibold text-[#0078D4]">
+                    SMC K={(block.params.gain ?? 6.5).toFixed(1)}
+                  </span>
+                )}
+
+                {block.kind === 'bang_bang' && (
+                  <svg width="40" height="26" viewBox="0 0 40 26" fill="none">
+                    <path d="M5 20H20V6H35" stroke="#0078D4" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                )}
+
                 {computedTf && (
                   <div className="flex flex-col items-center justify-center px-3 text-[11.5px] text-[#242424] font-medium leading-tight max-w-[100px] overflow-hidden">
                     <span className="truncate max-w-full">{formatPoly(computedTf.num)}</span>
@@ -771,18 +805,31 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </div>
                 )}
 
-                {block.kind === 'gain' && (
+                {(block.kind === 'gain' || block.kind === 'feedforward_gain') && (
                   <span className="text-[12.5px] font-semibold text-[#242424] font-mono-code">
-                    K={(block.params.gain ?? 1).toFixed(1)}
+                    {block.kind === 'feedforward_gain' ? 'FF=' : 'K='}{(block.params.gain ?? 1).toFixed(1)}
                   </span>
                 )}
 
-                {block.kind === 'integrator' && (
+                {(block.kind === 'integrator' || block.kind === 'integrator_antiwindup') && (
                   <div className="flex flex-col items-center text-[12px] font-medium">
                     <span>{(block.params.gain ?? 1).toFixed(1)}</span>
                     <span className="w-6 h-[1px] bg-[#242424] my-0.5" />
                     <span>s</span>
                   </div>
+                )}
+
+                {block.kind === 'abs_block' && (
+                  <span className="text-[13px] font-mono-code font-semibold text-[#242424]">
+                    |u|
+                  </span>
+                )}
+
+                {block.kind === 'bias_block' && (
+                  <span className="text-[12px] font-mono-code font-semibold text-[#242424]">
+                    u{(block.params.dcOffset ?? 0.2) >= 0 ? '+' : ''}
+                    {(block.params.dcOffset ?? 0.2).toFixed(2)}
+                  </span>
                 )}
 
                 {block.kind === 'transport_delay' && (
@@ -803,14 +850,20 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </span>
                 )}
 
-                {block.kind === 'dead_zone' && (
-                  <span className="text-[10.5px] font-mono-code text-[#242424]">
+                {(block.kind === 'dead_zone' || block.kind === 'backlash') && (
+                  <span className="text-[10px] font-mono-code text-[#242424]">
                     ±{(block.params.deadband ?? 0.15).toFixed(2)}
                   </span>
                 )}
 
+                {block.kind === 'hysteresis_relay' && (
+                  <span className="text-[10px] font-mono-code text-[#242424]">
+                    ±{(block.params.deadband ?? 0.2).toFixed(2)}V
+                  </span>
+                )}
+
                 {block.kind === 'quantizer' && (
-                  <span className="text-[10.5px] font-mono-code text-[#242424]">
+                  <span className="text-[10px] font-mono-code text-[#242424]">
                     Δ={(block.params.quantStep ?? 0.05).toFixed(2)}
                   </span>
                 )}
@@ -821,7 +874,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </span>
                 )}
 
-                {block.kind === 'scope' && (
+                {(block.kind === 'scope' || block.kind === 'xy_phase_sink') && (
                   <div className="ml-2 w-[38px] h-[34px] rounded-[4px] border border-[#9E9E9E] bg-[#F3F3F3] flex items-center justify-center">
                     <div className="w-[26px] h-[22px] rounded-[2px] border border-[#BDBDBD] bg-white" />
                   </div>
@@ -835,9 +888,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
 
                 {(block.kind === 'webserial_out' ||
                   block.kind === 'webserial_in' ||
+                  block.kind === 'pwm_dac_out' ||
                   block.kind === 'bode_probe') && (
                   <span className="text-[10.5px] font-mono-code text-[#0078D4] font-semibold">
-                    {block.kind === 'bode_probe' ? 'H(jω)' : `CH${block.params.hilChannel ?? 1}`}
+                    {block.kind === 'bode_probe'
+                      ? 'H(jω)'
+                      : block.kind === 'pwm_dac_out'
+                        ? `PWM${block.params.hilChannel ?? 1}`
+                        : `CH${block.params.hilChannel ?? 1}`}
                   </span>
                 )}
               </div>
@@ -846,9 +904,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 <div className="text-[12px] font-medium text-[#242424] whitespace-nowrap">
                   {block.title}
                 </div>
-                {block.kind === 'pid_controller' && (
+                {(block.kind === 'pid_controller' || block.kind === 'digital_pid') && (
                   <div className="text-[10.5px] text-[#616161] mt-0.5 whitespace-nowrap tabular-nums">
-                    PID(s) | Kp={(block.params.kp ?? 4.5).toFixed(1)}, Ki=
+                    {block.kind === 'digital_pid' ? `PID(z) Ts=${(block.params.sampleTime ?? 0.02).toFixed(2)}s` : 'PID(s)'} | Kp={(block.params.kp ?? 4.5).toFixed(1)}, Ki=
                     {(block.params.ki ?? 2.1).toFixed(1)}, Kd={(block.params.kd ?? 0.8).toFixed(1)}
                   </div>
                 )}
@@ -930,11 +988,12 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             );
           })()}
 
-          {/* PID / PI / PD / 2-DOF PID */}
+          {/* PID / PI / PD / 2-DOF PID / Digital PID */}
           {(selectedBlock.kind === 'pid_controller' ||
             selectedBlock.kind === 'pi_controller' ||
             selectedBlock.kind === 'pd_controller' ||
-            selectedBlock.kind === 'pid_2dof') && (
+            selectedBlock.kind === 'pid_2dof' ||
+            selectedBlock.kind === 'digital_pid') && (
             <div className="space-y-2">
               <div className="grid grid-cols-3 gap-2">
                 <div>
@@ -987,6 +1046,24 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </div>
                 )}
               </div>
+              {selectedBlock.kind === 'digital_pid' && (
+                <div>
+                  <label className="block text-[10.5px] text-[#616161] mb-0.5">Sample Time Ts (s)</label>
+                  <input
+                    type="number"
+                    step="0.005"
+                    min="0.005"
+                    value={selectedBlock.params.sampleTime ?? 0.02}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        sampleTime: Math.max(0.005, Number(e.target.value) || 0.02),
+                      })
+                    }
+                    className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
+                  />
+                </div>
+              )}
               {selectedBlock.kind === 'pid_2dof' && (
                 <div className="grid grid-cols-2 gap-2">
                   <div>
@@ -1334,7 +1411,120 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             </div>
           )}
 
-          {/* Filters & Delay */}
+          {/* Filters, FOPDT, RLC, Sliding Mode, Smith Predictor & Delay */}
+          {selectedBlock.kind === 'first_order_delay' && (
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  ['gain', 'Gain K'],
+                  ['tau', 'Time τ (s)'],
+                  ['delayTau', 'Dead td (s)'],
+                ] as const
+              ).map(([field, label]) => (
+                <div key={field}>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">{label}</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    value={selectedBlock.params[field] ?? 0.5}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
+                      })
+                    }
+                    className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedBlock.kind === 'rlc_circuit' && (
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  ['motorR', 'R (Ω)'],
+                  ['motorL', 'L (H)'],
+                  ['capC', 'C (F)'],
+                ] as const
+              ).map(([field, label]) => (
+                <div key={field}>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">{label}</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    value={selectedBlock.params[field] ?? 0.5}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
+                      })
+                    }
+                    className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedBlock.kind === 'sliding_mode' && (
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  ['gain', 'Gain K'],
+                  ['slidingLambda', 'Slope λ'],
+                  ['boundaryLayer', 'Layer φ'],
+                ] as const
+              ).map(([field, label]) => (
+                <div key={field}>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">{label}</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={selectedBlock.params[field] ?? 1}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        [field]: Math.max(0.02, Number(e.target.value) || 0.2),
+                      })
+                    }
+                    className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedBlock.kind === 'smith_predictor' && (
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  ['kp', 'Kp'],
+                  ['ki', 'Ki'],
+                  ['tau', 'Model τ (s)'],
+                  ['delayTau', 'Model td (s)'],
+                ] as const
+              ).map(([field, label]) => (
+                <div key={field}>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">{label}</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    value={selectedBlock.params[field] ?? 1}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
+                      })
+                    }
+                    className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
           {selectedBlock.kind === 'transport_delay' && (
             <div>
               <label className="block text-[10.5px] text-[#616161] mb-0.5">Time Delay τ (s)</label>
@@ -1355,7 +1545,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             </div>
           )}
 
-          {selectedBlock.kind === 'lowpass_filter' && (
+          {(selectedBlock.kind === 'lowpass_filter' ||
+            selectedBlock.kind === 'highpass_filter' ||
+            selectedBlock.kind === 'allpass_filter') && (
             <div>
               <label className="block text-[10.5px] text-[#616161] mb-0.5">Cutoff Frequency ωc (rad/s)</label>
               <input
@@ -1373,7 +1565,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             </div>
           )}
 
-          {selectedBlock.kind === 'notch_filter' && (
+          {(selectedBlock.kind === 'notch_filter' || selectedBlock.kind === 'bandpass_filter') && (
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-[10px] text-[#616161] mb-0.5">Center ω₀ (rad/s)</label>
@@ -1409,7 +1601,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
           )}
 
           {/* Nonlinear & Discrete Actuator Blocks */}
-          {selectedBlock.kind === 'saturation' && (
+          {(selectedBlock.kind === 'saturation' ||
+            selectedBlock.kind === 'bang_bang' ||
+            selectedBlock.kind === 'hysteresis_relay' ||
+            selectedBlock.kind === 'integrator_antiwindup' ||
+            selectedBlock.kind === 'pwm_dac_out') && (
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-[10px] text-[#616161] mb-0.5">Lower Limit u_min</label>
@@ -1462,12 +1658,21 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             </div>
           )}
 
-          {selectedBlock.kind === 'dead_zone' && (
-            <div>
-              <label className="block text-[10.5px] text-[#616161] mb-0.5">Deadband Half-Width δ</label>
+          {(selectedBlock.kind === 'dead_zone' ||
+            selectedBlock.kind === 'backlash' ||
+            selectedBlock.kind === 'hysteresis_relay' ||
+            selectedBlock.kind === 'bang_bang') && (
+            <div className="mt-1.5">
+              <label className="block text-[10.5px] text-[#616161] mb-0.5">
+                {selectedBlock.kind === 'backlash'
+                  ? 'Gear Half-Gap b'
+                  : selectedBlock.kind === 'hysteresis_relay' || selectedBlock.kind === 'bang_bang'
+                    ? 'Hysteresis Threshold ε'
+                    : 'Deadband Half-Width δ'}
+              </label>
               <input
                 type="number"
-                step="0.05"
+                step="0.02"
                 value={selectedBlock.params.deadband ?? 0.15}
                 onChange={(e) =>
                   onUpdateBlockParams(selectedBlock.id, {
@@ -1516,8 +1721,13 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             </div>
           )}
 
-          {/* Gain / Integrator / Derivative / Sensor / Summing */}
-          {(selectedBlock.kind === 'gain' || selectedBlock.kind === 'integrator' || selectedBlock.kind === 'sensor') && (
+          {/* Gain / Integrator / Double Integrator / Feedforward / Sensor */}
+          {(selectedBlock.kind === 'gain' ||
+            selectedBlock.kind === 'feedforward_gain' ||
+            selectedBlock.kind === 'integrator' ||
+            selectedBlock.kind === 'integrator_antiwindup' ||
+            selectedBlock.kind === 'double_integrator' ||
+            selectedBlock.kind === 'sensor') && (
             <div>
               <label className="block text-[10.5px] text-[#616161] mb-0.5">
                 {selectedBlock.kind === 'sensor' ? 'Feedback Gain H(s)' : 'Scalar Gain K'}
@@ -1530,6 +1740,26 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
                     gain: Number(e.target.value) || 0,
+                  })
+                }
+                className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
+              />
+            </div>
+          )}
+
+          {(selectedBlock.kind === 'bias_block' || selectedBlock.kind === 'constant_source') && (
+            <div>
+              <label className="block text-[10.5px] text-[#616161] mb-0.5">
+                {selectedBlock.kind === 'bias_block' ? 'Bias Offset b' : 'Constant Value C'}
+              </label>
+              <input
+                type="number"
+                step="0.1"
+                value={selectedBlock.params.dcOffset ?? 1.0}
+                onChange={(e) =>
+                  onUpdateBlockParams(selectedBlock.id, {
+                    ...selectedBlock.params,
+                    dcOffset: Number(e.target.value) || 0,
                   })
                 }
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
@@ -1593,6 +1823,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
 
           {/* Sources */}
           {(selectedBlock.kind === 'step_input' ||
+            selectedBlock.kind === 'doublet_input' ||
             selectedBlock.kind === 'sine_wave' ||
             selectedBlock.kind === 'pulse_generator' ||
             selectedBlock.kind === 'chirp_signal' ||
@@ -1653,9 +1884,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 </div>
               )}
 
-              {selectedBlock.kind === 'step_input' && (
+              {(selectedBlock.kind === 'step_input' || selectedBlock.kind === 'doublet_input') && (
                 <div>
-                  <label className="block text-[10px] text-[#616161] mb-0.5">Step Time (s)</label>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">Start Time (s)</label>
                   <input
                     type="number"
                     step="0.1"
@@ -1665,6 +1896,25 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
                         stepTime: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              )}
+
+              {selectedBlock.kind === 'doublet_input' && (
+                <div>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">Pulse Width (s)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.05"
+                    value={selectedBlock.params.pulseWidth ?? 0.6}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        pulseWidth: Math.max(0.05, Number(e.target.value) || 0.5),
                       })
                     }
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"

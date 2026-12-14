@@ -76,7 +76,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
         <div className="flex flex-col leading-tight min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="text-[14px] font-semibold text-[#242424] whitespace-nowrap tracking-[-0.01em]">
-              ControlStudio Web
+              Feedback Loop Studio
             </span>
             <span className="px-1.5 py-[1px] rounded-[4px] bg-[#E5E5E5] border border-[#D4D4D4] text-[10.5px] font-medium text-[#616161] whitespace-nowrap">
               v1.4.0

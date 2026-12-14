@@ -61,7 +61,7 @@ app.post('/api/copilot', async (req, res) => {
     }
 
     const systemContext = [
-      'You are an expert Control Systems & Hardware-in-the-Loop (HIL) Engineer inside ControlStudio Web.',
+      'You are an expert Control Systems & Hardware-in-the-Loop (HIL) Engineer inside Feedback Loop Studio.',
       `Current plant transfer function G(s): Numerator coeffs (descending s) = [${plantNum.join(', ')}], Denominator coeffs = [${plantDen.join(', ')}].`,
       `Current PID gains: Kp = ${kp.toFixed(2)}, Ki = ${ki.toFixed(2)}, Kd = ${kd.toFixed(2)}.`,
       `Current closed-loop metrics: Overshoot = ${overshoot.toFixed(2)}%, Settling Time = ${settlingTime.toFixed(2)}s, Phase Margin = ${phaseMargin.toFixed(1)} deg, Gain Margin = ${gainMargin.toFixed(1)} dB.`,
@@ -136,7 +136,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ControlStudio Web server running on http://localhost:${PORT}`);
+    console.log(`Feedback Loop Studio server running on http://localhost:${PORT}`);
   });
 }
 

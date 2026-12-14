@@ -223,6 +223,9 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     case 'integrator':
       return { num: [p.gain ?? 1], den: [1, 0], isNonlinear: false };
 
+    case 'integrator_antiwindup':
+      return { num: [p.gain ?? 1], den: [1, 0], isNonlinear: true };
+
     case 'derivative': {
       const kd = p.kd ?? 0.5;
       const n = Math.max(1, p.filterN ?? 50);
@@ -234,6 +237,26 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       const tau = Math.max(1e-3, p.tau ?? 0.5);
       return { num: [k], den: [tau, 1], isNonlinear: false };
     }
+
+    case 'first_order_delay': {
+      // FOPDT: K * e^(-delayTau * s) / (tau*s + 1) using 1st/2nd-order Padé for frequency/symbolic
+      const k = p.gain ?? 1.5;
+      const tau = Math.max(1e-3, p.tau ?? 0.45);
+      const td = Math.max(0, p.delayTau ?? 0.08);
+      if (td < 1e-4) {
+        return { num: [k], den: [tau, 1], isNonlinear: false };
+      }
+      const padeNum = [(td * td) / 12, -td / 2, 1];
+      const padeDen = [(td * td) / 12, td / 2, 1];
+      return {
+        num: polyScale(padeNum, k),
+        den: polyMul([tau, 1], padeDen),
+        isNonlinear: false,
+      };
+    }
+
+    case 'double_integrator':
+      return { num: [p.gain ?? 1], den: [1, 0, 0], isNonlinear: false };
 
     case 'second_order': {
       const k = p.gain ?? 1;
@@ -251,6 +274,21 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       return { num: [wc], den: [1, wc], isNonlinear: false };
     }
 
+    case 'highpass_filter': {
+      const wc = Math.max(0.05, p.cutoffFreq ?? 4);
+      return { num: [1, 0], den: [1, wc], isNonlinear: false };
+    }
+
+    case 'bandpass_filter': {
+      const w0 = Math.max(0.1, p.notchFreq ?? 10);
+      const q = Math.max(0.2, p.qualityFactor ?? 3);
+      return {
+        num: [w0 / q, 0],
+        den: [1, w0 / q, w0 * w0],
+        isNonlinear: false,
+      };
+    }
+
     case 'notch_filter': {
       const w0 = Math.max(0.1, p.notchFreq ?? 10);
       const q = Math.max(0.2, p.qualityFactor ?? 4);
@@ -259,6 +297,11 @@ export function getBlockTransferFunction(block: DiagramBlock): {
         den: [1, w0 / q, w0 * w0],
         isNonlinear: false,
       };
+    }
+
+    case 'allpass_filter': {
+      const wc = Math.max(0.05, p.cutoffFreq ?? 10);
+      return { num: [1, -wc], den: [1, wc], isNonlinear: false };
     }
 
     case 'transport_delay': {
@@ -282,17 +325,18 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     }
 
     case 'pid_controller':
-    case 'pid_2dof': {
+    case 'pid_2dof':
+    case 'digital_pid': {
       const kp = p.kp ?? 4.5;
       const ki = p.ki ?? 2.1;
       const kd = p.kd ?? 0.8;
       if (Math.abs(ki) < 1e-6 && Math.abs(kd) < 1e-6) {
-        return { num: [kp], den: [1], isNonlinear: false };
+        return { num: [kp], den: [1], isNonlinear: block.kind === 'digital_pid' };
       }
       return {
         num: trimLeadingZeros([kd, kp, ki]),
         den: [1, 0],
-        isNonlinear: false,
+        isNonlinear: block.kind === 'digital_pid',
       };
     }
 
@@ -325,6 +369,20 @@ export function getBlockTransferFunction(block: DiagramBlock): {
         num: [k, k * z],
         den: [1, pole],
         isNonlinear: false,
+      };
+    }
+
+    case 'feedforward_gain':
+      return { num: [p.gain ?? 1.2], den: [1], isNonlinear: false };
+
+    case 'smith_predictor': {
+      // Primary PI/PID action for open-loop symbolic view
+      const kp = p.kp ?? 2.8;
+      const ki = p.ki ?? 2.0;
+      return {
+        num: trimLeadingZeros([kp, ki]),
+        den: [1, 0],
+        isNonlinear: true,
       };
     }
 
@@ -361,6 +419,18 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       };
     }
 
+    case 'rlc_circuit': {
+      // Series RLC capacitor voltage output: G(s) = 1 / (L*C*s^2 + R*C*s + 1)
+      const R = Math.max(0.01, p.motorR ?? 2.0);
+      const L = Math.max(1e-4, p.motorL ?? 0.5);
+      const C = Math.max(1e-4, p.capC ?? 0.25);
+      return {
+        num: [1],
+        den: [L * C, R * C, 1],
+        isNonlinear: false,
+      };
+    }
+
     case 'mass_spring_damper': {
       const m = Math.max(0.05, p.mass ?? 1.0);
       const c = Math.max(0, p.dampingC ?? 2.0);
@@ -373,8 +443,7 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     }
 
     case 'inverted_pendulum': {
-      // Linearized pendulum angle / cart force: G(s) = (1/l) / (s^2 - (M+m)g/(M*l))
-      // Stabilizable with positive feedback or outer loop; modeled with realistic unstable pole
+      // Linearized pendulum angle / cart force: G(s) = (1/(M*l)) / (s^2 - (M+m)g/(M*l))
       const M = Math.max(0.1, p.cartMass ?? 1.0);
       const m = Math.max(0.05, p.poleMass ?? 0.2);
       const l = Math.max(0.1, p.poleLength ?? 0.5);
@@ -409,8 +478,14 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     case 'saturation':
     case 'rate_limiter':
     case 'dead_zone':
+    case 'backlash':
+    case 'hysteresis_relay':
     case 'quantizer':
     case 'zoh':
+    case 'bang_bang':
+    case 'sliding_mode':
+    case 'abs_block':
+    case 'bias_block':
       return { num: [1], den: [1], isNonlinear: true };
 
     default:
@@ -559,7 +634,7 @@ export function computeCrc16(bytes: number[]): string {
 export function generateStm32CppCode(kp: number, ki: number, kd: number, ts = 0.001): string {
   const { num, den } = discretizePidTustin(kp, ki, kd, ts);
   return `/**
- * ControlStudio Web v1.4.0 - Auto-Generated STM32F405 HAL Firmware
+ * Feedback Loop Studio v1.4.0 - Auto-Generated STM32F405 HAL Firmware
  * Bilinear (Tustin) Discrete PID Controller @ Fs = ${(1 / ts).toFixed(0)} Hz (Ts = ${ts} s)
  * Continuous Gains: Kp = ${kp.toFixed(2)}, Ki = ${ki.toFixed(2)}, Kd = ${kd.toFixed(2)}
  */
@@ -614,7 +689,7 @@ export function generateVerilogCode(kp: number, ki: number, kd: number, ts = 0.0
     return `32'h${hex}`;
   };
   const { num } = discretizePidTustin(kp, ki, kd, ts);
-  return `// ControlStudio Web v1.4.0 - Fixed-Point Q16.16 Verilog RTL
+  return `// Feedback Loop Studio v1.4.0 - Fixed-Point Q16.16 Verilog RTL
 // Tustin Discrete PID Controller (Kp=${kp.toFixed(2)}, Ki=${ki.toFixed(2)}, Kd=${kd.toFixed(2)})
 module pid_controller #(
   parameter signed [31:0] B0 = ${toQ16(num[0])}, // ${num[0].toFixed(4)}
