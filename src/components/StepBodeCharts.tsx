@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { BodePoint, StepPoint } from '../types/control';
+import type { BodePoint, RobustnessEnvelopePoint, StepPoint } from '../types/control';
 
 interface StepPlotProps {
   stepData: StepPoint[];
@@ -12,6 +12,8 @@ interface StepPlotProps {
   showControl?: boolean;
   showError?: boolean;
   large?: boolean;
+  baselineStepData?: StepPoint[] | null;
+  robustnessEnvelope?: RobustnessEnvelopePoint[] | null;
 }
 
 export const StepResponseChart: React.FC<StepPlotProps> = ({
@@ -25,8 +27,12 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   showControl = false,
   showError = false,
   large = false,
+  baselineStepData = null,
+  robustnessEnvelope = null,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [cursorAIdx, setCursorAIdx] = useState<number | null>(null);
+  const [cursorBIdx, setCursorBIdx] = useState<number | null>(null);
 
   const W = large ? 540 : 272;
   const H = large ? 260 : 146;
@@ -38,13 +44,25 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   const plotH = H - padT - padB;
 
   const visiblePts = stepData.filter((p) => p.t <= maxTime + 0.02);
+  const visibleBaseline = baselineStepData
+    ? baselineStepData.filter((p) => p.t <= maxTime + 0.02)
+    : null;
+  const visibleEnv = robustnessEnvelope
+    ? robustnessEnvelope.filter((p) => p.t <= maxTime + 0.02)
+    : null;
+
   const allVals = visiblePts.map((p) => p.y);
+  if (visibleBaseline) allVals.push(...visibleBaseline.map((p) => p.y));
+  if (visibleEnv) {
+    allVals.push(...visibleEnv.map((p) => p.minY), ...visibleEnv.map((p) => p.maxY));
+  }
   if (showRef) allVals.push(...visiblePts.map((p) => p.r));
   if (showError) allVals.push(...visiblePts.map((p) => p.e));
   if (showControl) allVals.push(...visiblePts.map((p) => p.u));
 
+  const targetRef = stepData.length > 0 ? stepData[stepData.length - 1].r : 1.0;
   const rawMin = Math.min(0, ...allVals);
-  const rawMax = Math.max(1.2, peakValue + 0.08, ...allVals);
+  const rawMax = Math.max(1.2, Math.abs(targetRef) * 1.2, peakValue + 0.08, ...allVals);
   const yMin = rawMin < -0.05 ? Math.floor(rawMin * 10) / 10 : 0;
   const yMax = Math.max(1.25, Math.ceil(rawMax * 10) / 10);
 
@@ -55,6 +73,25 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   const pathY = visiblePts
     .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.y).toFixed(1)}`)
     .join(' ');
+  const pathBaseline =
+    visibleBaseline && visibleBaseline.length > 1
+      ? visibleBaseline
+          .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.y).toFixed(1)}`)
+          .join(' ')
+      : '';
+  const pathEnvelope =
+    visibleEnv && visibleEnv.length > 1
+      ? [
+          ...visibleEnv.map(
+            (p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.maxY).toFixed(1)}`
+          ),
+          ...[...visibleEnv]
+            .reverse()
+            .map((p) => `L ${mapX(p.t).toFixed(1)} ${mapY(p.minY).toFixed(1)}`),
+          'Z',
+        ].join(' ')
+      : '';
+
   const pathRef = showRef
     ? visiblePts
         .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.r).toFixed(1)}`)
@@ -71,24 +108,22 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
         .join(' ')
     : '';
 
-  const refY = mapY(1.0);
+  const refY = mapY(targetRef);
   const peakX = mapX(peakTime);
   const peakYPos = mapY(peakValue);
   const settleX = mapX(Math.min(maxTime, settlingTime));
 
-  const yTicks = [yMin, yMin + (yMax - yMin) * 0.25, yMin + (yMax - yMin) * 0.5, 1.0, yMax]
-    .filter((v, idx, arr) => v >= yMin - 0.01 && v <= yMax + 0.01 && arr.indexOf(v) === idx)
+  const yTicks = [yMin, yMin + (yMax - yMin) * 0.25, yMin + (yMax - yMin) * 0.5, targetRef, yMax]
+    .filter((v, idx, arr) => v >= yMin - 0.01 && v <= yMax + 0.01 && arr.findIndex((x) => Math.abs(x - v) < 0.03) === idx)
     .sort((a, b) => a - b);
   const xTicks = [0, 0.2, 0.4, 0.6, 0.8, 1.0].map((f) => Number((f * maxTime).toFixed(2)));
 
-  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+  const findNearestIndex = (e: React.MouseEvent<SVGSVGElement>): number | null => {
+    if (visiblePts.length === 0) return null;
     const rect = e.currentTarget.getBoundingClientRect();
     const relX = ((e.clientX - rect.left) / rect.width) * W;
     const tHover = ((relX - padL) / plotW) * maxTime;
-    if (tHover < 0 || tHover > maxTime) {
-      setHoverIdx(null);
-      return;
-    }
+    if (tHover < 0 || tHover > maxTime) return null;
     let best = 0;
     let bestDist = Infinity;
     for (let i = 0; i < visiblePts.length; i++) {
@@ -98,20 +133,54 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
         best = i;
       }
     }
-    setHoverIdx(best);
+    return best;
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    setHoverIdx(findNearestIndex(e));
+  };
+
+  const handleClickPlot = (e: React.MouseEvent<SVGSVGElement>) => {
+    const idx = findNearestIndex(e);
+    if (idx === null) return;
+    if (cursorAIdx === null) {
+      setCursorAIdx(idx);
+    } else if (cursorBIdx === null) {
+      setCursorBIdx(idx);
+    } else {
+      setCursorAIdx(idx);
+      setCursorBIdx(null);
+    }
   };
 
   const hovered = hoverIdx !== null ? visiblePts[hoverIdx] : null;
+  const cursorA = cursorAIdx !== null && cursorAIdx < visiblePts.length ? visiblePts[cursorAIdx] : null;
+  const cursorB = cursorBIdx !== null && cursorBIdx < visiblePts.length ? visiblePts[cursorBIdx] : null;
 
   return (
     <div className="w-full">
-      <div className="text-center text-[10.5px] font-semibold text-[#242424] mb-0.5">
-        Step Response
+      <div className="flex items-center justify-between mb-0.5">
+        <span className="text-[10.5px] font-semibold text-[#242424] mx-auto">
+          Step Response
+        </span>
+        {(cursorA || cursorB) && (
+          <button
+            type="button"
+            onClick={() => {
+              setCursorAIdx(null);
+              setCursorBIdx(null);
+            }}
+            className="text-[9.5px] text-[#0078D4] hover:underline cursor-pointer"
+          >
+            Clear Cursors
+          </button>
+        )}
       </div>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         className="w-full h-auto block cursor-crosshair"
         onMouseMove={handleMouseMove}
+        onClick={handleClickPlot}
         onMouseLeave={() => setHoverIdx(null)}
       >
         {yTicks.map((tick) => {
@@ -123,9 +192,9 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
                 y1={py}
                 x2={W - padR}
                 y2={py}
-                stroke={Math.abs(tick - 1.0) < 0.02 ? '#8C8C8C' : '#EDEDED'}
-                strokeWidth={Math.abs(tick - 1.0) < 0.02 ? '0.9' : '0.8'}
-                strokeDasharray={Math.abs(tick - 1.0) < 0.02 ? '3 3' : undefined}
+                stroke={Math.abs(tick - targetRef) < 0.02 ? '#8C8C8C' : '#EDEDED'}
+                strokeWidth={Math.abs(tick - targetRef) < 0.02 ? '0.9' : '0.8'}
+                strokeDasharray={Math.abs(tick - targetRef) < 0.02 ? '3 3' : undefined}
               />
               <text
                 x={padL - 4}
@@ -191,6 +260,22 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
           Time (s)
         </text>
 
+        {/* Robustness ±20% Uncertainty Envelope */}
+        {pathEnvelope && (
+          <path d={pathEnvelope} fill="#0078D4" fillOpacity="0.14" stroke="none" />
+        )}
+
+        {/* Pinned Baseline Ghost Curve */}
+        {pathBaseline && (
+          <path
+            d={pathBaseline}
+            fill="none"
+            stroke="#8C8C8C"
+            strokeWidth="1.35"
+            strokeDasharray="4 3"
+          />
+        )}
+
         {overshootPct > 1.0 && peakTime <= maxTime && !showControl && (
           <g>
             <line
@@ -255,6 +340,64 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
         {showError && <path d={pathErr} fill="none" stroke="#008272" strokeWidth="1.3" />}
         <path d={pathY} fill="none" stroke="#0078D4" strokeWidth="1.75" strokeLinejoin="round" />
 
+        {/* Dual Scope Cursors A & B */}
+        {cursorA && (
+          <g>
+            <line
+              x1={mapX(cursorA.t)}
+              y1={padT}
+              x2={mapX(cursorA.t)}
+              y2={padT + plotH}
+              stroke="#008272"
+              strokeWidth="1.1"
+              strokeDasharray="3 2"
+            />
+            <circle
+              cx={mapX(cursorA.t)}
+              cy={mapY(cursorA.y)}
+              r="3.2"
+              fill="#008272"
+              stroke="#FFFFFF"
+              strokeWidth="1"
+            />
+            <text
+              x={mapX(cursorA.t) + 3}
+              y={padT + 9}
+              className="fill-[#008272] text-[8px] font-bold"
+            >
+              A
+            </text>
+          </g>
+        )}
+        {cursorB && (
+          <g>
+            <line
+              x1={mapX(cursorB.t)}
+              y1={padT}
+              x2={mapX(cursorB.t)}
+              y2={padT + plotH}
+              stroke="#8764B8"
+              strokeWidth="1.1"
+              strokeDasharray="3 2"
+            />
+            <circle
+              cx={mapX(cursorB.t)}
+              cy={mapY(cursorB.y)}
+              r="3.2"
+              fill="#8764B8"
+              stroke="#FFFFFF"
+              strokeWidth="1"
+            />
+            <text
+              x={mapX(cursorB.t) + 3}
+              y={padT + 9}
+              className="fill-[#8764B8] text-[8px] font-bold"
+            >
+              B
+            </text>
+          </g>
+        )}
+
         {hovered && (
           <g>
             <line
@@ -294,6 +437,29 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
           </g>
         )}
       </svg>
+
+      {/* Dual Cursor Delta Telemetry Readout */}
+      {(cursorA || cursorB) && (
+        <div className="mt-1 px-2 py-1 rounded-[4px] bg-[#F8F8F8] border border-[#E5E5E5] font-mono-code text-[9.5px] text-[#242424] flex flex-wrap items-center justify-between gap-x-2 tabular-nums">
+          {cursorA && (
+            <span className="text-[#008272]">
+              A({cursorA.t.toFixed(2)}s, {cursorA.y.toFixed(3)})
+            </span>
+          )}
+          {cursorB && (
+            <span className="text-[#8764B8]">
+              B({cursorB.t.toFixed(2)}s, {cursorB.y.toFixed(3)})
+            </span>
+          )}
+          {cursorA && cursorB && (
+            <span className="font-semibold text-[#242424]">
+              Δt={(cursorB.t - cursorA.t).toFixed(2)}s | Δy={(cursorB.y - cursorA.y).toFixed(3)}
+              {Math.abs(cursorB.t - cursorA.t) > 1e-4 &&
+                ` | m=${((cursorB.y - cursorA.y) / (cursorB.t - cursorA.t)).toFixed(2)}/s`}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 };

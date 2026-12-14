@@ -12,11 +12,7 @@ import {
   Checkmark16Regular,
   ArrowDownload16Regular,
 } from '@fluentui/react-icons';
-import {
-  formatPoly,
-  generateStm32CppCode,
-  generateVerilogCode,
-} from '../engine/controlMath';
+import { formatPoly } from '../engine/controlMath';
 import type {
   BottomTabId,
   ConsoleLogEntry,
@@ -35,11 +31,8 @@ interface BottomDockPanelProps {
   onConnectWebSerial: () => void;
   onDisconnectWebSerial: () => void;
   analysis: StabilityAnalysis;
-  kp: number;
-  ki: number;
-  kd: number;
+  generatedCppCode: string;
   onDownloadCpp: () => void;
-  onDownloadVerilog: () => void;
 }
 
 const TABS: {
@@ -51,7 +44,7 @@ const TABS: {
   { id: 'symbolic', label: 'Symbolic Transfer Function', Icon: BranchFork16Regular },
   { id: 'webserial', label: 'WebSerial Packet Monitor', Icon: PlugConnected16Regular },
   { id: 'stability', label: 'Stability Metrics', Icon: DataLine16Regular },
-  { id: 'codegen', label: 'Generated C++ / Verilog', Icon: Code16Regular },
+  { id: 'codegen', label: 'Generated C++ (STM32 HAL)', Icon: Code16Regular },
 ];
 
 export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
@@ -65,13 +58,9 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
   onConnectWebSerial,
   onDisconnectWebSerial,
   analysis,
-  kp,
-  ki,
-  kd,
+  generatedCppCode,
   onDownloadCpp,
-  onDownloadVerilog,
 }) => {
-  const [codeLang, setCodeLang] = useState<'cpp' | 'verilog'>('cpp');
   const [copied, setCopied] = useState(false);
 
   if (dockState === 'closed') {
@@ -96,14 +85,9 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
       ? 'h-[360px]'
       : 'h-[175px]';
 
-  const generatedCode =
-    codeLang === 'cpp'
-      ? generateStm32CppCode(kp, ki, kd, 0.001)
-      : generateVerilogCode(kp, ki, kd, 0.001);
-
   const handleCopyCode = async () => {
     try {
-      await navigator.clipboard.writeText(generatedCode);
+      await navigator.clipboard.writeText(generatedCppCode);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -394,29 +378,13 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
           {activeTab === 'codegen' && (
             <div className="flex flex-col h-full">
               <div className="flex items-center justify-between mb-1.5 shrink-0">
-                <div className="flex items-center gap-1 bg-[#F3F3F3] p-0.5 rounded-[4px] border border-[#E0E0E0]">
-                  <button
-                    type="button"
-                    onClick={() => setCodeLang('cpp')}
-                    className={`px-2.5 py-0.5 rounded-[3px] text-[11px] font-semibold cursor-pointer ${
-                      codeLang === 'cpp'
-                        ? 'bg-white text-[#0078D4] shadow-xs'
-                        : 'text-[#616161] hover:text-[#242424]'
-                    }`}
-                  >
-                    STM32 HAL C++
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCodeLang('verilog')}
-                    className={`px-2.5 py-0.5 rounded-[3px] text-[11px] font-semibold cursor-pointer ${
-                      codeLang === 'verilog'
-                        ? 'bg-white text-[#0078D4] shadow-xs'
-                        : 'text-[#616161] hover:text-[#242424]'
-                    }`}
-                  >
-                    Fixed-Point Verilog RTL
-                  </button>
+                <div className="flex items-center gap-2 text-[11.5px]">
+                  <span className="px-2 py-0.5 rounded-[4px] bg-[#EBF3FC] border border-[#B3D6F2] text-[#0078D4] font-semibold">
+                    STM32F405 HAL C++17 Firmware
+                  </span>
+                  <span className="text-[#616161]">
+                    Graph-compiled Discrete Tustin Controller &amp; Anti-Windup
+                  </span>
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -433,22 +401,22 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
                     ) : (
                       <>
                         <Copy16Regular className="w-3.5 h-3.5 text-[#616161]" />
-                        <span>Copy</span>
+                        <span>Copy C++</span>
                       </>
                     )}
                   </button>
                   <button
                     type="button"
-                    onClick={codeLang === 'cpp' ? onDownloadCpp : onDownloadVerilog}
+                    onClick={onDownloadCpp}
                     className="h-[24px] px-2.5 rounded-[4px] bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <ArrowDownload16Regular className="w-3.5 h-3.5" />
-                    <span>{codeLang === 'cpp' ? 'Export .cpp' : 'Export .v'}</span>
+                    <span>Export .cpp</span>
                   </button>
                 </div>
               </div>
               <pre className="flex-1 overflow-auto bg-[#FAFAFA] border border-[#E0E0E0] rounded-[6px] p-2.5 font-mono-code text-[11px] leading-[1.48] text-[#242424] select-text">
-                {generatedCode}
+                {generatedCppCode}
               </pre>
             </div>
           )}

@@ -25,19 +25,60 @@ import {
   computeCrc16,
   formatPoly,
   generateStm32CppCode,
-  generateVerilogCode,
 } from './engine/controlMath';
-import { analyzeDiagramGraph, autoTuneDiagram } from './engine/graphSolver';
+import {
+  analyzeDiagramGraph,
+  runRobustnessSweep,
+  tuneWithRule,
+} from './engine/graphSolver';
 import type {
   ActivityTabId,
   BlockCatalogItem,
   BottomTabId,
   ConsoleLogEntry,
+  CsdProjectFile,
   DiagramBlock,
   DiagramWire,
+  DisturbanceConfig,
   HilPacket,
   SolverMethod,
+  StabilityAnalysis,
+  TuningMethod,
 } from './types/control';
+
+interface DiagramSnapshot {
+  blocks: DiagramBlock[];
+  wires: DiagramWire[];
+  projectFilename: string;
+}
+
+const PID_TUNABLE_KINDS = new Set([
+  'pid_controller',
+  'pi_controller',
+  'pd_controller',
+  'pid_2dof',
+  'digital_pid',
+  'smith_predictor',
+  'lqr',
+]);
+
+function cloneBlocks(blocks: DiagramBlock[]): DiagramBlock[] {
+  return blocks.map((b) => ({
+    ...b,
+    params: {
+      ...b.params,
+      num: b.params.num ? [...b.params.num] : undefined,
+      den: b.params.den ? [...b.params.den] : undefined,
+      ssA: b.params.ssA ? ([...b.params.ssA] as [number, number, number, number]) : undefined,
+      ssB: b.params.ssB ? ([...b.params.ssB] as [number, number]) : undefined,
+      ssC: b.params.ssC ? ([...b.params.ssC] as [number, number]) : undefined,
+    },
+  }));
+}
+
+function cloneWires(wires: DiagramWire[]): DiagramWire[] {
+  return wires.map((w) => ({ ...w }));
+}
 
 function nowTimestamp(): string {
   const d = new Date();
@@ -48,8 +89,8 @@ function nowTimestamp(): string {
   return `${hh}:${mm}:${ss}.${ms}`;
 }
 
-function downloadTextFile(filename: string, content: string) {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -101,9 +142,22 @@ export default function App() {
   const [wires, setWires] = useState<DiagramWire[]>(DEFAULT_WIRES);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
 
+  // Undo / Redo History Stacks (capped at 50 snapshots)
+  const [pastHistory, setPastHistory] = useState<DiagramSnapshot[]>([]);
+  const [futureHistory, setFutureHistory] = useState<DiagramSnapshot[]>([]);
+
   const [solver, setSolver] = useState<SolverMethod>('RK45');
   const [simTime, setSimTime] = useState<number>(5.0);
   const [zoomPct, setZoomPct] = useState<number>(100);
+  const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
+
+  const [disturbance, setDisturbance] = useState<DisturbanceConfig>({
+    enabled: false,
+    amplitude: -0.6,
+    time: 1.5,
+  });
+  const [robustnessEnabled, setRobustnessEnabled] = useState<boolean>(false);
+  const [baselineAnalysis, setBaselineAnalysis] = useState<StabilityAnalysis | null>(null);
 
   const [bottomTab, setBottomTab] = useState<BottomTabId>('console');
   const [dockState, setDockState] = useState<'normal' | 'minimized' | 'maximized' | 'closed'>(
@@ -129,10 +183,31 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [expandedPlotsOpen, setExpandedPlotsOpen] = useState(false);
 
+  const pushSnapshot = useCallback(() => {
+    setPastHistory((prev) => [
+      ...prev.slice(-49),
+      {
+        blocks: cloneBlocks(blocks),
+        wires: cloneWires(wires),
+        projectFilename,
+      },
+    ]);
+    setFutureHistory([]);
+  }, [blocks, wires, projectFilename]);
+
   // Real graph-compiled simulation & frequency analysis
   const analysis = useMemo(
-    () => analyzeDiagramGraph(blocks, wires, simTime, solver),
-    [blocks, wires, simTime, solver]
+    () => analyzeDiagramGraph(blocks, wires, simTime, solver, disturbance),
+    [blocks, wires, simTime, solver, disturbance]
+  );
+
+  // Genuine ±20% Plant Uncertainty Monte Carlo Envelope Sweep
+  const robustnessResult = useMemo(
+    () =>
+      robustnessEnabled
+        ? runRobustnessSweep(blocks, wires, simTime, solver, disturbance)
+        : null,
+    [robustnessEnabled, blocks, wires, simTime, solver, disturbance]
   );
 
   const kp = analysis.compiled.effectiveKp;
@@ -141,7 +216,40 @@ export default function App() {
   const plantNum = analysis.compiled.effectivePlantNum;
   const plantDen = analysis.compiled.effectivePlantDen;
 
-  // Derive real HIL telemetry from actual final simulation state (zero hardcoded constants)
+  // Graph-compiled STM32F405 HAL C++17 Firmware
+  const generatedCppCode = useMemo(() => {
+    const satBlk = blocks.find(
+      (b) =>
+        b.kind === 'saturation' ||
+        b.kind === 'pwm_dac_out' ||
+        b.kind === 'integrator_antiwindup'
+    );
+    const discreteBlk = blocks.find(
+      (b) => b.kind === 'digital_pid' || b.kind === 'zoh'
+    );
+    const ffBlk = blocks.find((b) => b.kind === 'feedforward_gain');
+    const pidBlk = blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
+
+    return generateStm32CppCode({
+      kp,
+      ki,
+      kd,
+      ts: discreteBlk?.params.sampleTime ?? (solver === 'Tustin' ? 0.001 : 0.001),
+      uMin: satBlk?.params.satMin ?? -12.0,
+      uMax: satBlk?.params.satMax ?? 12.0,
+      sensorGain: analysis.compiled.effectiveSensorGain,
+      ffGain: ffBlk?.params.gain ?? 0.0,
+      filterN: pidBlk?.params.filterN ?? 80.0,
+      projectFilename,
+      closedLoopNum: analysis.closedLoopNum,
+      closedLoopDen: analysis.closedLoopDen,
+      plantNum,
+      plantDen,
+      isMultiLoop: analysis.compiled.isMultiLoop,
+    });
+  }, [blocks, kp, ki, kd, solver, analysis, projectFilename, plantNum, plantDen]);
+
+  // Derive real HIL telemetry from actual final simulation state
   const latestStepPt = analysis.stepData[analysis.stepData.length - 1] ?? {
     t: 0,
     y: 0,
@@ -154,7 +262,15 @@ export default function App() {
   const [hilTelemetry, setHilTelemetry] = useState(() => ({
     adcVolts: Math.min(3.3, Math.max(0, latestStepPt.y * 3.1)),
     pwmPct: Math.min(100, Math.max(0, 50 + latestStepPt.u * 4.5)),
-    jitterUs: Math.max(1, Math.min(25, Math.round((analysis.compiled.solveTimeMs / Math.max(1, analysis.compiled.stepCount)) * 1000))),
+    jitterUs: Math.max(
+      1,
+      Math.min(
+        25,
+        Math.round(
+          (analysis.compiled.solveTimeMs / Math.max(1, analysis.compiled.stepCount)) * 1000
+        )
+      )
+    ),
   }));
 
   useEffect(() => {
@@ -162,20 +278,32 @@ export default function App() {
       setHilTelemetry({
         adcVolts: Math.min(3.3, Math.max(0, latestStepPt.y * 3.1)),
         pwmPct: Math.min(100, Math.max(0, 50 + latestStepPt.u * 4.5)),
-        jitterUs: Math.max(1, Math.min(25, Math.round((analysis.compiled.solveTimeMs / Math.max(1, analysis.compiled.stepCount)) * 1000))),
+        jitterUs: Math.max(
+          1,
+          Math.min(
+            25,
+            Math.round(
+              (analysis.compiled.solveTimeMs / Math.max(1, analysis.compiled.stepCount)) * 1000
+            )
+          )
+        ),
       });
     }
   }, [latestStepPt, analysis.compiled.solveTimeMs, analysis.compiled.stepCount, isSimulating]);
 
-  // Real initial HIL packets derived directly from solved stepData
   const [hilPackets, setHilPackets] = useState<HilPacket[]>(() => {
     const indices = [15, 30, 45, 60].filter((idx) => idx < analysis.stepData.length);
     return indices
       .reverse()
-      .map((idx, i) => buildHilPacketFromStep(100 + (indices.length - i) * 100, analysis.stepData[idx], analysis.compiled.solveTimeMs));
+      .map((idx, i) =>
+        buildHilPacketFromStep(
+          100 + (indices.length - i) * 100,
+          analysis.stepData[idx],
+          analysis.compiled.solveTimeMs
+        )
+      );
   });
 
-  // Real initial console logs computed from actual analysis (no hardcoded dummy values)
   const initializedLogsRef = useRef(false);
   const [logs, setLogs] = useState<ConsoleLogEntry[]>(() => {
     const ts = nowTimestamp();
@@ -237,7 +365,106 @@ export default function App() {
     ]);
   }, []);
 
-  // Computed AI recommendation text (never hardcoded)
+  const handleUndo = useCallback(() => {
+    if (pastHistory.length === 0) return;
+    const target = pastHistory[pastHistory.length - 1];
+    setFutureHistory((prev) => [
+      ...prev,
+      { blocks: cloneBlocks(blocks), wires: cloneWires(wires), projectFilename },
+    ]);
+    setPastHistory((prev) => prev.slice(0, -1));
+    setBlocks(cloneBlocks(target.blocks));
+    setWires(cloneWires(target.wires));
+    setProjectFilename(target.projectFilename);
+    setSelectedBlockId(null);
+    appendLog('INFO', `Undo restored schematic (${target.projectFilename}).`);
+  }, [pastHistory, blocks, wires, projectFilename, appendLog]);
+
+  const handleRedo = useCallback(() => {
+    if (futureHistory.length === 0) return;
+    const target = futureHistory[futureHistory.length - 1];
+    setPastHistory((prev) => [
+      ...prev,
+      { blocks: cloneBlocks(blocks), wires: cloneWires(wires), projectFilename },
+    ]);
+    setFutureHistory((prev) => prev.slice(0, -1));
+    setBlocks(cloneBlocks(target.blocks));
+    setWires(cloneWires(target.wires));
+    setProjectFilename(target.projectFilename);
+    setSelectedBlockId(null);
+    appendLog('INFO', `Redo re-applied schematic (${target.projectFilename}).`);
+  }, [futureHistory, blocks, wires, projectFilename, appendLog]);
+
+  const handleSaveProject = useCallback(() => {
+    const payload: CsdProjectFile = {
+      format: 'feedback-loop-studio-csd',
+      version: '1.0',
+      projectFilename,
+      solver,
+      simTime,
+      blocks: cloneBlocks(blocks),
+      wires: cloneWires(wires),
+    };
+    downloadTextFile(projectFilename, JSON.stringify(payload, null, 2), 'application/json');
+    appendLog('INFO', `Saved schematic project to ${projectFilename}.`);
+  }, [projectFilename, solver, simTime, blocks, wires, appendLog]);
+
+  const handleImportProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as Partial<CsdProjectFile>;
+        if (!Array.isArray(parsed.blocks) || !Array.isArray(parsed.wires)) {
+          appendLog('WARN', `Invalid .csd project structure in ${file.name}.`);
+          return;
+        }
+        pushSnapshot();
+        setBlocks(cloneBlocks(parsed.blocks));
+        setWires(cloneWires(parsed.wires));
+        setProjectFilename(parsed.projectFilename || file.name);
+        if (parsed.solver) setSolver(parsed.solver);
+        if (typeof parsed.simTime === 'number' && Number.isFinite(parsed.simTime)) {
+          setSimTime(Math.max(1, Math.min(20, parsed.simTime)));
+        }
+        setSelectedBlockId(null);
+        setBaselineAnalysis(null);
+        appendLog('INFO', `Loaded project ${parsed.projectFilename || file.name} (${parsed.blocks.length} blocks).`);
+      } catch {
+        appendLog('WARN', `Failed to parse project JSON from ${file.name}.`);
+      }
+    },
+    [pushSnapshot, appendLog]
+  );
+
+  // Global Keyboard Shortcuts: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z / Ctrl+S
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isEditingText) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveProject();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleUndo, handleRedo, handleSaveProject]);
+
+  // Computed AI recommendation text
   const aiRecommendationText = useMemo(() => {
     if (aiCustomSummary) return aiCustomSummary;
     const os = analysis.overshootPct;
@@ -256,15 +483,7 @@ export default function App() {
       setAiCustomSummary(null);
       setBlocks((prev) =>
         prev.map((blk) =>
-          [
-            'pid_controller',
-            'pi_controller',
-            'pd_controller',
-            'pid_2dof',
-            'digital_pid',
-            'smith_predictor',
-            'lqr',
-          ].includes(blk.kind)
+          PID_TUNABLE_KINDS.has(blk.kind)
             ? { ...blk, params: { ...blk.params, [field]: value } }
             : blk
         )
@@ -302,14 +521,13 @@ export default function App() {
     }
   };
 
-  const handleAutoTune = () => {
+  const handleAutoTune = (method: TuningMethod = 'optimizer') => {
+    pushSnapshot();
     setAiCustomSummary(null);
-    const tuned = autoTuneDiagram(blocks, wires, solver);
+    const tuned = tuneWithRule(blocks, wires, solver, method);
     setBlocks((prev) =>
       prev.map((blk) =>
-        ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid'].includes(
-          blk.kind
-        )
+        PID_TUNABLE_KINDS.has(blk.kind)
           ? {
               ...blk,
               params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
@@ -319,11 +537,11 @@ export default function App() {
     );
     appendLog(
       'AI',
-      `Auto-Tune converged: Kp=${tuned.kp.toFixed(2)}, Ki=${tuned.ki.toFixed(2)}, Kd=${tuned.kd.toFixed(2)} | OS=${tuned.metrics.overshootPct.toFixed(1)}%, Ts=${tuned.metrics.settlingTime.toFixed(2)}s, PM=+${tuned.metrics.phaseMarginDeg.toFixed(1)}°`
+      `${tuned.summary}: Kp=${tuned.kp.toFixed(2)}, Ki=${tuned.ki.toFixed(2)}, Kd=${tuned.kd.toFixed(2)} | OS=${tuned.metrics.overshootPct.toFixed(1)}%, Ts=${tuned.metrics.settlingTime.toFixed(2)}s, PM=+${tuned.metrics.phaseMarginDeg.toFixed(1)}°`
     );
   };
 
-  // Simulation playback loop stepping strictly through real solved ODE stepData
+  // Simulation playback loop stepping through solved ODE stepData
   useEffect(() => {
     if (!isSimulating) return;
     let tick = 0;
@@ -384,7 +602,7 @@ export default function App() {
     setIsSimulating(true);
     appendLog(
       'INFO',
-      `Starting ${solver} simulation (${simTime.toFixed(1)}s) on ${projectFilename} [${analysis.compiled.forwardBlockIds.length} forward, ${analysis.compiled.feedbackBlockIds.length} feedback blocks]...`
+      `Starting ${solver} simulation (${simTime.toFixed(1)}s) on ${projectFilename} [${analysis.compiled.loopCount} loop(s), ${analysis.compiled.forwardBlockIds.length} forward, ${analysis.compiled.feedbackBlockIds.length} feedback blocks]...`
     );
   };
 
@@ -419,9 +637,12 @@ export default function App() {
   };
 
   const handleAddBlockFromCatalog = (item: BlockCatalogItem, x?: number, y?: number) => {
+    pushSnapshot();
     const offsetCount = blocks.length - 6;
-    const nx = x ?? 120 + (offsetCount % 4) * 55;
-    const ny = y ?? 80 + (offsetCount % 3) * 45;
+    const rawX = x ?? 120 + (offsetCount % 4) * 55;
+    const rawY = y ?? 80 + (offsetCount % 3) * 45;
+    const nx = snapToGrid ? Math.round(rawX / 16) * 16 : rawX;
+    const ny = snapToGrid ? Math.round(rawY / 16) * 16 : rawY;
     const isCircle = item.kind === 'summing_point';
     const newBlk: DiagramBlock = {
       id: `${item.kind}-${Date.now().toString().slice(-4)}`,
@@ -457,10 +678,12 @@ export default function App() {
   };
 
   const handleSelectPreset = (preset: ProjectPreset) => {
+    pushSnapshot();
     setAiCustomSummary(null);
+    setBaselineAnalysis(null);
     setProjectFilename(preset.filename);
-    setBlocks(preset.blocks.map((b) => ({ ...b, params: { ...b.params } })));
-    setWires(preset.wires.map((w) => ({ ...w })));
+    setBlocks(cloneBlocks(preset.blocks));
+    setWires(cloneWires(preset.wires));
     setSelectedBlockId(null);
     appendLog('INFO', `Loaded project ${preset.filename}: ${preset.description}`);
   };
@@ -471,18 +694,19 @@ export default function App() {
       <TopHeaderBar
         projectFilename={projectFilename}
         isSimulating={isSimulating}
+        canUndo={pastHistory.length > 0}
+        canRedo={futureHistory.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onSaveProject={handleSaveProject}
+        onImportProjectFile={handleImportProjectFile}
         onRunSimulation={handleRunSimulation}
         onToggleAiAssistant={() => {
           setShowCopilotCard(true);
           setAiModalOpen(true);
         }}
         onAutoTune={handleAutoTune}
-        onDownloadCpp={() =>
-          downloadTextFile('pid_stm32f405.cpp', generateStm32CppCode(kp, ki, kd))
-        }
-        onDownloadVerilog={() =>
-          downloadTextFile('pid_controller.v', generateVerilogCode(kp, ki, kd))
-        }
+        onDownloadCpp={() => downloadTextFile('pid_stm32f405.cpp', generatedCppCode)}
         onOpenCodegenTab={() => {
           setDockState('normal');
           setBottomTab('codegen');
@@ -531,6 +755,7 @@ export default function App() {
             wires={wires}
             selectedBlockId={selectedBlockId}
             onSelectBlock={setSelectedBlockId}
+            onDragStartSnapshot={pushSnapshot}
             onMoveBlock={(id, x, y) =>
               setBlocks((prev) => prev.map((b) => (b.id === id ? { ...b, x, y } : b)))
             }
@@ -539,12 +764,14 @@ export default function App() {
               setBlocks((prev) => prev.map((b) => (b.id === id ? { ...b, params } : b)));
             }}
             onDeleteBlock={(id) => {
+              pushSnapshot();
               setBlocks((prev) => prev.filter((b) => b.id !== id));
               setWires((prev) => prev.filter((w) => w.fromBlockId !== id && w.toBlockId !== id));
               setSelectedBlockId(null);
               appendLog('INFO', `Removed block ${id} from diagram.`);
             }}
             onAddWire={(fromBlockId, toBlockId, toPort) => {
+              pushSnapshot();
               const wireId = `user-w-${Date.now().toString().slice(-4)}`;
               setWires((prev) => [
                 ...prev,
@@ -553,14 +780,18 @@ export default function App() {
               appendLog('INFO', `Connected signal ${fromBlockId} -> ${toBlockId}.`);
             }}
             onDeleteWire={(wireId) => {
+              pushSnapshot();
               setWires((prev) => prev.filter((w) => w.id !== wireId));
               appendLog('INFO', `Disconnected wire ${wireId}.`);
             }}
             onDropCatalogBlock={handleDropCatalogBlock}
             onResetDiagram={() => {
+              pushSnapshot();
               setAiCustomSummary(null);
-              setBlocks(DEFAULT_BLOCKS);
-              setWires(DEFAULT_WIRES);
+              setBaselineAnalysis(null);
+              setProjectFilename('Quad_Motor_HIL.csd');
+              setBlocks(cloneBlocks(DEFAULT_BLOCKS));
+              setWires(cloneWires(DEFAULT_WIRES));
               setSelectedBlockId(null);
               appendLog('INFO', 'Diagram reset to default Quad_Motor_HIL.csd closed loop.');
             }}
@@ -580,6 +811,12 @@ export default function App() {
             liveErrorVal={liveErrorVal}
             zoomPct={zoomPct}
             onChangeZoom={setZoomPct}
+            snapToGrid={snapToGrid}
+            onToggleSnapToGrid={() => setSnapToGrid((s) => !s)}
+            disturbance={disturbance}
+            onChangeDisturbance={setDisturbance}
+            robustnessEnabled={robustnessEnabled}
+            onToggleRobustness={() => setRobustnessEnabled((r) => !r)}
           />
 
           <BottomDockPanel
@@ -593,21 +830,19 @@ export default function App() {
             onConnectWebSerial={handleWebSerialConnect}
             onDisconnectWebSerial={() => setHilConnected(false)}
             analysis={analysis}
-            kp={kp}
-            ki={ki}
-            kd={kd}
-            onDownloadCpp={() =>
-              downloadTextFile('pid_stm32f405.cpp', generateStm32CppCode(kp, ki, kd))
-            }
-            onDownloadVerilog={() =>
-              downloadTextFile('pid_controller.v', generateVerilogCode(kp, ki, kd))
-            }
+            generatedCppCode={generatedCppCode}
+            onDownloadCpp={() => downloadTextFile('pid_stm32f405.cpp', generatedCppCode)}
           />
         </main>
 
         {/* Zone E: Right Inspector Panel */}
         <RightInspectorPanel
           analysis={analysis}
+          baselineAnalysis={baselineAnalysis}
+          onTogglePinBaseline={() =>
+            setBaselineAnalysis((prev) => (prev ? null : analysis))
+          }
+          robustnessResult={robustnessResult}
           simTime={simTime}
           kp={kp}
           ki={ki}
@@ -657,11 +892,10 @@ export default function App() {
         plantDen={plantDen}
         analysis={analysis}
         onApplyRecommended={(newKp, newKi, newKd, summary) => {
+          pushSnapshot();
           setBlocks((prev) =>
             prev.map((blk) =>
-              ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid'].includes(
-                blk.kind
-              )
+              PID_TUNABLE_KINDS.has(blk.kind)
                 ? { ...blk, params: { ...blk.params, kp: newKp, ki: newKi, kd: newKd } }
                 : blk
             )
@@ -669,7 +903,7 @@ export default function App() {
           setAiCustomSummary(summary);
           appendLog(
             'AI',
-            `Applied Gemini Co-Pilot gains: Kp=${newKp.toFixed(2)}, Ki=${newKi.toFixed(2)}, Kd=${newKd.toFixed(2)} — ${summary}`
+            `Applied Co-Pilot gains: Kp=${newKp.toFixed(2)}, Ki=${newKi.toFixed(2)}, Kd=${newKd.toFixed(2)} — ${summary}`
           );
         }}
       />
@@ -695,6 +929,8 @@ export default function App() {
         }}
         analysis={analysis}
         simTime={simTime}
+        baselineStepData={baselineAnalysis?.stepData ?? null}
+        robustnessEnvelope={robustnessResult?.envelope ?? null}
       />
     </div>
   );

@@ -187,12 +187,34 @@ export interface BlockCatalogItem {
 
 export type SolverMethod = 'RK45' | 'RK4' | 'Tustin' | 'Euler';
 
+export type TuningMethod = 'optimizer' | 'ziegler_nichols' | 'imc' | 'cohen_coon';
+
+export interface DisturbanceConfig {
+  enabled: boolean;
+  amplitude: number;
+  time: number;
+}
+
 export interface StepPoint {
   t: number;
   y: number;
   r: number;
   u: number;
   e: number;
+}
+
+export interface RobustnessEnvelopePoint {
+  t: number;
+  minY: number;
+  maxY: number;
+}
+
+export interface RobustnessSweepResult {
+  envelope: RobustnessEnvelopePoint[];
+  worstOvershootPct: number;
+  worstSettlingTime: number;
+  unstableCount: number;
+  totalRuns: number;
 }
 
 export interface BodePoint {
@@ -208,10 +230,25 @@ export interface ComplexNumber {
   im: number;
 }
 
+export interface RootLocusBranch {
+  kValues: number[];
+  points: ComplexNumber[];
+}
+
+export interface RootLocusData {
+  openLoopPoles: ComplexNumber[];
+  openLoopZeros: ComplexNumber[];
+  branches: RootLocusBranch[];
+  currentPoles: ComplexNumber[];
+}
+
 export interface CompiledLoopSummary {
   forwardBlockIds: string[];
   feedbackBlockIds: string[];
   hasFeedbackLoop: boolean;
+  isMultiLoop: boolean;
+  hasFeedforward: boolean;
+  loopCount: number;
   feedbackSign: -1 | 1;
   hasNonlinearity: boolean;
   nonlinearBlocks: string[];
@@ -281,6 +318,16 @@ export interface HilPacket {
   adcVolts: number;
   jitterUs: number;
   crcHex: string;
+}
+
+export interface CsdProjectFile {
+  format: 'feedback-loop-studio-csd';
+  version: string;
+  projectFilename: string;
+  solver: SolverMethod;
+  simTime: number;
+  blocks: DiagramBlock[];
+  wires: DiagramWire[];
 }
 
 export type BottomTabId =

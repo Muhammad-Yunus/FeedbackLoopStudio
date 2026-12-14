@@ -5,17 +5,17 @@
 **Browser-Native Control System Design, Symbolic Analysis & Hardware-in-the-Loop (HIL) Simulation IDE**
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v1.4.0-0078D4?style=for-the-badge" alt="Version v1.4.0" />
   <img src="https://img.shields.io/badge/React-19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB" alt="React 19" />
   <img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Vite-8-646CFF?style=for-the-badge&logo=vite&logoColor=white" alt="Vite" />
   <img src="https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" alt="Tailwind CSS v4" />
   <img src="https://img.shields.io/badge/Control_Blocks-57_Active-008272?style=for-the-badge" alt="57 Control Blocks" />
   <img src="https://img.shields.io/badge/HIL-WebSerial_STM32-107C10?style=for-the-badge" alt="WebSerial STM32 HIL" />
+  <img src="https://img.shields.io/badge/Firmware-C++17_STM32_HAL-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++17 STM32 HAL" />
   <img src="https://img.shields.io/badge/UI-Fluent_UI_2-0078D4?style=for-the-badge&logo=microsoft&logoColor=white" alt="Fluent UI 2" />
 </p>
 
-Design closed-loop dynamic systems, compile block diagrams into continuous/discrete transfer functions, run deterministic **RK45 / RK4 / Tustin / Euler** simulations, stream live **STM32F405** telemetry via **WebSerial**, and export **C++ HAL** & **Verilog RTL** directly in the browser.
+Design single- and multi-loop dynamic systems, compile block diagrams into continuous/discrete transfer functions, run deterministic **RK45 / RK4 / Tustin / Euler** simulations with **±20% Monte Carlo robustness sweeps**, inspect **Nyquist & Root Locus** trajectories, stream **STM32F405** telemetry via **WebSerial**, and export production **C++17 STM32 HAL** firmware directly in the browser.
 
 </div>
 
@@ -24,25 +24,35 @@ Design closed-loop dynamic systems, compile block diagrams into continuous/discr
 ## Screenshots
 
 ### Main Control Workspace (`Quad_Motor_HIL.csd`)
-Interactive orthogonal block-diagram editor with **57 real-time control blocks**, live Step Response & Bode Magnitude/Phase plots, AI Control Co-Pilot gain tuning, and deterministic HIL console telemetry.
+Interactive orthogonal block-diagram editor with **57 real-time control blocks**, **Pin Baseline** comparison traces, **±20% Plant Uncertainty** envelope bands, **Dual Measurement Cursors ($A/B, \Delta t, \Delta y$)**, load disturbance injection $d(t)$, classical tuning rules (Ziegler-Nichols, IMC/Lambda, Cohen-Coon, Graph Optimizer), and deterministic HIL console telemetry.
 
 ![Feedback Loop Studio Main Workspace](./docs/feedback-loop-studio-workspace.png)
 
-### Nyquist Contour & Closed-Loop S-Plane Pole-Zero Analyzer
-Real-time frequency-domain $L(j\omega)$ Nyquist encirclement plot around $(-1, 0)$ alongside BIBO pole-zero maps solved via Durand-Kerner polynomial root finding.
+### Nyquist, S-Plane Pole-Zero & Root Locus ($K$-Sweep) Analyzer
+Three-panel frequency & root analyzer featuring real-time $L(j\omega)$ Nyquist encirclements around $(-1, 0)$, closed-loop pole-zero maps solved via Durand-Kerner root finding, and interactive **Evans Root Locus ($1 + K \cdot L(s) = 0$)** branch trajectories.
 
-![Nyquist and S-Plane Stability Analysis](./docs/feedback-loop-studio-nyquist-splane.png)
+![Nyquist, Pole-Zero and Root Locus Analysis](./docs/feedback-loop-studio-nyquist-splane.png)
 
-### Auto-Tuned Response & Target Code Generation (STM32 HAL C++ / Verilog RTL)
-Bilinear (Tustin) discretization targeting STM32F405 `TIM2` 1 kHz interrupt firmware and fixed-point `Q16.16` Verilog RTL modules.
+### Multi-Loop Cascade Topologies & C++17 STM32 HAL Firmware Export
+General topological signal-flow compiler supporting **Cascade Inner/Outer Loops** (`Cascade_Velocity_Position.csd`) and **Parallel Feedforward** (`Feedforward_Disturbance.csd`), paired with graph-compiled **C++17 STM32F405 HAL** (`DiscretePidController` with Tustin integration, filtered derivative, anti-windup clamping, and `TIM2` ISR duty scaling).
 
-![Auto-Tuned Response and Code Generation](./docs/feedback-loop-studio-codegen-hil.png)
+![Cascade Multi-Loop and STM32 HAL C++17 Code Generation](./docs/feedback-loop-studio-codegen-hil.png)
+
+---
+
+## Key Capabilities
+
+- **57 Functional Control Blocks:** Every source, filter, compensator, physical plant, nonlinearity, and HIL sink participates in both symbolic polynomial reduction and hybrid time-domain ODE integration.
+- **Multi-Loop Topology Compiler:** Evaluates single-loop, cascade inner/outer feedback loops, parallel feedforward paths, and nodal complex linear systems $(I - M)X = b$ for Bode/Nyquist frequency response.
+- **Robustness & Disturbance Testing:** Inject programmable step load disturbances $d(t)$ at plant inputs and run deterministic **13-corner Monte Carlo ±20% plant uncertainty sweeps** rendered as shaded envelope bands.
+- **Scope Comparison & Cursors:** Pin any step response as a dashed baseline trace ($\Delta\text{OS}$, $\Delta T_s$) and click the Step plot to place interactive dual cursors ($A, B, \Delta t, \Delta y$, slope $m$).
+- **Classical & Optimizer Tuning:** Auto-tune controllers via Graph Grid Search, **Ziegler-Nichols** ($K_u/T_u$ or FOPDT reaction curve), **IMC / Lambda** (Skogestad), or **Cohen-Coon** rules, plus Gemini AI Co-Pilot analysis.
+- **Project Workflow:** Save and load portable `.csd` JSON schematics, toggle `16px` Snap-to-Grid, and navigate edits with full Undo/Redo (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+S`).
+- **STM32F405 HAL C++17 Firmware Export:** Generates compile-ready `feedback_loop::DiscretePidController` C++17 code incorporating actual diagram sample time $T_s$, actuator saturation limits, feedforward gain, sensor feedback gain, conditional anti-windup, CRC-16/CCITT helper, and `TIM2_IRQHandler` PWM timer compare scaling.
 
 ---
 
 ## Control Block Library (57 Blocks)
-
-Every block in the library is wired into both the **symbolic polynomial reducer** and the **hybrid time-domain ODE solver**:
 
 | Category | Count | Included Control & Signal Blocks |
 | :--- | :---: | :--- |
@@ -67,23 +77,23 @@ Every block in the library is wired into both the **symbolic polynomial reducer*
 │   ├── components/                      # Fluent UI 2 IDE workspace panels & modals
 │   │   ├── ActivityBar.tsx              # Far-left navigation rail
 │   │   ├── AiAssistantModal.tsx         # Gemini-powered Control Co-Pilot modal
-│   │   ├── BlockLibrarySidebar.tsx      # Searchable 57-block catalog, presets & HIL config
-│   │   ├── BottomDockPanel.tsx          # Console, Symbolic TF, WebSerial, Metrics & Codegen
-│   │   ├── DiagramCanvas.tsx            # Dot-grid canvas, orthogonal wire router & inspector
-│   │   ├── NyquistModal.tsx             # Nyquist L(jω) & S-Plane Pole-Zero modal
-│   │   ├── RightInspectorPanel.tsx      # Live Step/Bode scope, sliders & HIL telemetry
+│   │   ├── BlockLibrarySidebar.tsx      # Searchable 57-block catalog, 6 presets & HIL config
+│   │   ├── BottomDockPanel.tsx          # Console, Symbolic TF, WebSerial, Metrics & C++17 HAL
+│   │   ├── DiagramCanvas.tsx            # Dot-grid canvas, disturbance/±20% tools & inspector
+│   │   ├── NyquistModal.tsx             # Nyquist L(jω), S-Plane Pole-Zero & Root Locus modal
+│   │   ├── RightInspectorPanel.tsx      # Step/Bode scope, baseline pin, sliders & telemetry
 │   │   ├── StatusBar.tsx                # Bottom connection, solver latency & zoom bar
-│   │   ├── StepBodeCharts.tsx           # High-precision SVG scientific charts
-│   │   ├── TopHeaderBar.tsx             # Command bar (Run, AI Assistant, Auto-Tune, Export)
+│   │   ├── StepBodeCharts.tsx           # Vector SVG charts with cursors, baseline & band overlays
+│   │   ├── TopHeaderBar.tsx             # Undo/Redo, .csd Save/Open, Auto-Tune & Export C++ HAL
 │   │   └── WorkspaceModals.tsx          # Solver settings, quick guide & enlarged plots
 │   ├── data/
-│   │   └── defaultDiagram.ts            # 57-block catalog & 4 built-in .csd project presets
+│   │   └── defaultDiagram.ts            # 57-block catalog & 6 built-in .csd project presets
 │   ├── engine/
-│   │   ├── controlMath.ts               # Polynomial algebra, Durand-Kerner roots, Bode, Tustin & codegen
-│   │   └── graphSolver.ts               # Topological graph compiler, hybrid ODE solver & auto-tuner
+│   │   ├── controlMath.ts               # Polynomial/complex algebra, Root Locus, Bode & C++17 codegen
+│   │   └── graphSolver.ts               # Multi-loop compiler, hybrid ODE, robustness sweep & tuners
 │   ├── types/
 │   │   └── control.ts                   # Strict TypeScript definitions for blocks, wires & metrics
-│   ├── App.tsx                          # IDE state orchestration & WebSerial integration
+│   ├── App.tsx                          # IDE state, history stack, .csd I/O & solver orchestration
 │   ├── index.css                        # Tailwind CSS v4 + Fluent UI 2 design tokens
 │   └── main.tsx                         # React entry point
 ├── server.ts                            # Express HTTP server, Vite dev middleware & /api/copilot proxy
@@ -101,30 +111,24 @@ Every block in the library is wired into both the **symbolic polynomial reducer*
 
 ```mermaid
 flowchart LR
-    UI["Fluent UI 2 Canvas & Inspector<br/>(57 Control Blocks + Orthogonal Wires)"]
-    COMPILER["Topological Graph Compiler<br/>(src/engine/graphSolver.ts)"]
-    SYMBOLIC["Symbolic & Frequency Engine<br/>(Polynomial TF, Durand-Kerner Poles, Bode/Nyquist)"]
-    ODE["Hybrid Time-Domain Solver<br/>(RK45 / RK4 / Tustin / Euler + Nonlinear Runtime)"]
-    CODEGEN["Target Firmware Generator<br/>(STM32F405 HAL C++ & Q16.16 Verilog RTL)"]
+    UI["Fluent UI 2 Canvas & Inspector<br/>(57 Control Blocks, Cursors & Baseline Overlay)"]
+    COMPILER["Multi-Loop Topological Compiler<br/>(src/engine/graphSolver.ts)"]
+    SYMBOLIC["Symbolic, Nyquist & Root Locus Engine<br/>(Nodal Linear Solver, Durand-Kerner Roots, K-Sweep)"]
+    ODE["Hybrid Time-Domain & Robustness Solver<br/>(RK45 / RK4 / Tustin / Euler + ±20% Sweep)"]
+    CODEGEN["STM32F405 C++17 HAL Generator<br/>(DiscretePidController, Anti-Windup & TIM2 ISR)"]
     HIL["WebSerial USB-CDC / STM32 HIL Bridge<br/>(CRC-16/CCITT-FALSE Telemetry Packets)"]
     API["Express Backend (/api/copilot)<br/>(Server-side Gemini API Proxy)"]
 
-    UI -->|Diagram Graph| COMPILER
+    UI -->|Diagram Graph & d(t)| COMPILER
     COMPILER --> SYMBOLIC
     COMPILER --> ODE
-    SYMBOLIC -->|Poles, GM/PM, T(s)| UI
-    ODE -->|Step Response & Node Traces| UI
-    ODE -->|Live Control Loop Frames| HIL
-    COMPILER -->|Tustin Coefficients| CODEGEN
+    SYMBOLIC -->|Poles, Root Locus, GM/PM| UI
+    ODE -->|Step Response & ±20% Band| UI
+    ODE -->|Loop Telemetry Frames| HIL
+    COMPILER -->|Gains, Saturation & Ts| CODEGEN
     UI -->|Plant & Target Specs| API
     API -->|Recommended PID Gains| UI
 ```
-
-### Key Architectural Highlights
-- **Topological Graph Compiler (`graphSolver.ts`):** Traverses forward and feedback wire paths starting from source blocks through summing junctions, controllers, nonlinear actuators, and physical plants, computing both exact symbolic $L(s) / T(s)$ polynomials and block-by-block hybrid numerical integration.
-- **Zero-Backend Numerical Core (`controlMath.ts`):** Runs polynomial multiplication/addition, 2x2 State-Space-to-Transfer-Function reduction, 2nd-order Padé dead-time approximation, complex Durand-Kerner root finding, gain/phase margin calculation, and Tustin discretization directly on the client.
-- **Server-Side AI Proxy (`server.ts`):** Keeps `GEMINI_API_KEY` strictly on the server via `POST /api/copilot`, returning structured PID tuning recommendations using `@google/genai`.
-- **Hardware-in-the-Loop & Codegen:** Interfaces with physical serial targets via browser `navigator.serial` (or deterministic internal STM32F405 telemetry loop) and exports ready-to-compile C++ and Q16.16 Verilog HDL.
 
 ---
 
@@ -134,10 +138,10 @@ flowchart LR
 | :--- | :--- |
 | **Frontend Framework** | React 19, TypeScript, Vite 8 |
 | **Styling & Design System** | Tailwind CSS v4, `@fluentui/react-icons`, Fluent UI 2 Light Theme |
-| **Numerical & Control Engine** | Custom TypeScript RK45/RK4/Tustin ODE Solver, Durand-Kerner Root Solver, Padé Approximator |
-| **Data Visualization** | Custom High-DPI Vector SVG Step Response, Dual-Axis Bode, Nyquist & S-Plane Charts |
+| **Numerical & Control Engine** | Custom TypeScript RK45/RK4/Tustin ODE Solver, Durand-Kerner Root Solver, Evans Root Locus, Padé Approximator |
+| **Data Visualization** | Custom High-DPI Vector SVG Step Response (Cursors/Baseline/Band), Bode, Nyquist & Root Locus |
 | **Backend & AI Integration** | Node.js, Express 4, `@google/genai` (server-side `/api/copilot` route) |
-| **Hardware & Target Export** | Browser WebSerial API (`navigator.serial`), STM32 HAL C++ & Fixed-Point Verilog RTL |
+| **Hardware & Target Export** | Browser WebSerial API (`navigator.serial`), STM32F405 HAL C++17 Firmware Export |
 
 ---
 

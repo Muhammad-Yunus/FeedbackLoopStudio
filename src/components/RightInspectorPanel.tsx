@@ -1,10 +1,18 @@
 import React from 'react';
-import { Sparkle16Regular, Dismiss16Regular } from '@fluentui/react-icons';
+import {
+  Sparkle16Regular,
+  Dismiss16Regular,
+  Pin16Regular,
+  PinOff16Regular,
+} from '@fluentui/react-icons';
 import { BodePlotChart, StepResponseChart } from './StepBodeCharts';
-import type { StabilityAnalysis } from '../types/control';
+import type { RobustnessSweepResult, StabilityAnalysis } from '../types/control';
 
 interface RightInspectorPanelProps {
   analysis: StabilityAnalysis;
+  baselineAnalysis: StabilityAnalysis | null;
+  onTogglePinBaseline: () => void;
+  robustnessResult: RobustnessSweepResult | null;
   simTime: number;
   kp: number;
   ki: number;
@@ -78,6 +86,9 @@ function SliderRow({
 
 export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   analysis,
+  baselineAnalysis,
+  onTogglePinBaseline,
+  robustnessResult,
   simTime,
   kp,
   ki,
@@ -92,6 +103,13 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   aiRecommendationText,
   hilTelemetry,
 }) => {
+  const deltaOs = baselineAnalysis
+    ? analysis.overshootPct - baselineAnalysis.overshootPct
+    : null;
+  const deltaTs = baselineAnalysis
+    ? analysis.settlingTime - baselineAnalysis.settlingTime
+    : null;
+
   return (
     <aside
       aria-label="Inspector Panel"
@@ -99,14 +117,45 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
     >
       {/* Top Card: Live Response & Analysis */}
       <div className="bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-4 p-3 flex flex-col gap-2.5">
-        <h2 className="text-[13px] font-semibold text-[#242424] leading-none">
-          Live Response &amp; Analysis
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[13px] font-semibold text-[#242424] leading-none">
+            Live Response &amp; Analysis
+          </h2>
+          <button
+            type="button"
+            onClick={onTogglePinBaseline}
+            title={
+              baselineAnalysis
+                ? 'Unpin dashed gray baseline trace'
+                : 'Pin current step response as dashed baseline reference'
+            }
+            className={`h-[22px] px-2 rounded-[4px] border text-[10.5px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+              baselineAnalysis
+                ? 'bg-[#EBF3FC] border-[#0078D4] text-[#0078D4]'
+                : 'bg-white border-[#D1D1D1] text-[#616161] hover:bg-[#F5F5F5] hover:text-[#242424]'
+            }`}
+          >
+            {baselineAnalysis ? (
+              <>
+                <PinOff16Regular className="w-3 h-3" />
+                <span>Unpin</span>
+              </>
+            ) : (
+              <>
+                <Pin16Regular className="w-3 h-3" />
+                <span>Pin Baseline</span>
+              </>
+            )}
+          </button>
+        </div>
 
         {/* Sub-section 1: Scope - Step Response */}
         <div>
-          <div className="text-[11px] font-semibold text-[#242424] mb-1">
-            Scope - Step Response
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-[11px] font-semibold text-[#242424]">
+              Scope - Step Response
+            </span>
+            <span className="text-[9.5px] text-[#616161]">Click plot for A/B cursors</span>
           </div>
           <StepResponseChart
             stepData={analysis.stepData}
@@ -115,7 +164,30 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             peakValue={analysis.peakValue}
             settlingTime={analysis.settlingTime}
             maxTime={simTime === 5.0 ? 2.5 : simTime}
+            baselineStepData={baselineAnalysis?.stepData ?? null}
+            robustnessEnvelope={robustnessResult?.envelope ?? null}
           />
+
+          {baselineAnalysis && deltaOs !== null && deltaTs !== null && (
+            <div className="mt-1.5 px-2 py-1 rounded-[4px] bg-[#F5F5F5] border border-[#E5E5E5] font-mono-code text-[10px] text-[#424242] flex items-center justify-between tabular-nums">
+              <span>vs Baseline:</span>
+              <span>
+                ΔOS {deltaOs >= 0 ? '+' : ''}
+                {deltaOs.toFixed(1)}% | ΔTs {deltaTs >= 0 ? '+' : ''}
+                {deltaTs.toFixed(2)}s
+              </span>
+            </div>
+          )}
+
+          {robustnessResult && (
+            <div className="mt-1.5 px-2 py-1 rounded-[4px] bg-[#EBF3FC] border border-[#B3D6F2] font-mono-code text-[10px] text-[#242424] flex items-center justify-between tabular-nums">
+              <span>±20% Band ({robustnessResult.totalRuns} runs):</span>
+              <span>
+                Max OS {robustnessResult.worstOvershootPct.toFixed(1)}% | Ts{' '}
+                {robustnessResult.worstSettlingTime.toFixed(2)}s
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="border-t border-[#EEEEEE]" />
@@ -175,7 +247,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
               onClick={onOpenNyquist}
               className="flex-1 h-[28px] px-2 rounded-[4px] bg-white border border-[#D1D1D1] hover:bg-[#F5F5F5] text-[#242424] text-[11.5px] font-semibold cursor-pointer whitespace-nowrap transition-colors"
             >
-              Analyze Stability (Nyquist)
+              Nyquist / Root Locus
             </button>
           </div>
 

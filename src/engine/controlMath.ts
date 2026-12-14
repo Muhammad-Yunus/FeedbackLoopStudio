@@ -2,7 +2,8 @@ import type {
   BodePoint,
   ComplexNumber,
   DiagramBlock,
-  SolverMethod,
+  RootLocusBranch,
+  RootLocusData,
 } from '../types/control';
 
 export function polyAdd(a: number[], b: number[]): number[] {
@@ -55,6 +56,21 @@ export function polyEvalComplex(coeffs: number[], s: ComplexNumber): ComplexNumb
   return { re, im };
 }
 
+export function complexAdd(a: ComplexNumber, b: ComplexNumber): ComplexNumber {
+  return { re: a.re + b.re, im: a.im + b.im };
+}
+
+export function complexSub(a: ComplexNumber, b: ComplexNumber): ComplexNumber {
+  return { re: a.re - b.re, im: a.im - b.im };
+}
+
+export function complexMul(a: ComplexNumber, b: ComplexNumber): ComplexNumber {
+  return {
+    re: a.re * b.re - a.im * b.im,
+    im: a.re * b.im + a.im * b.re,
+  };
+}
+
 export function complexDiv(a: ComplexNumber, b: ComplexNumber): ComplexNumber {
   const denom = b.re * b.re + b.im * b.im;
   if (denom < 1e-18) return { re: 1e9, im: 0 };
@@ -62,6 +78,54 @@ export function complexDiv(a: ComplexNumber, b: ComplexNumber): ComplexNumber {
     re: (a.re * b.re + a.im * b.im) / denom,
     im: (a.im * b.re - a.re * b.im) / denom,
   };
+}
+
+/**
+ * Solve complex linear system A * x = b via Gaussian elimination with partial pivoting
+ */
+export function solveComplexLinearSystem(
+  A: ComplexNumber[][],
+  b: ComplexNumber[]
+): ComplexNumber[] {
+  const n = b.length;
+  const M = A.map((row, i) => [...row.map((c) => ({ ...c })), { ...b[i] }]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxNorm = Math.hypot(M[col][col].re, M[col][col].im);
+    for (let r = col + 1; r < n; r++) {
+      const norm = Math.hypot(M[r][col].re, M[r][col].im);
+      if (norm > maxNorm) {
+        maxNorm = norm;
+        pivotRow = r;
+      }
+    }
+    if (pivotRow !== col) {
+      const tmp = M[col];
+      M[col] = M[pivotRow];
+      M[pivotRow] = tmp;
+    }
+    const pivot = M[col][col];
+    if (Math.hypot(pivot.re, pivot.im) < 1e-14) continue;
+
+    for (let r = col + 1; r < n; r++) {
+      const factor = complexDiv(M[r][col], pivot);
+      for (let c = col; c <= n; c++) {
+        M[r][c] = complexSub(M[r][c], complexMul(factor, M[col][c]));
+      }
+    }
+  }
+
+  const x: ComplexNumber[] = new Array(n).fill(null).map(() => ({ re: 0, im: 0 }));
+  for (let r = n - 1; r >= 0; r--) {
+    let sum = M[r][n];
+    for (let c = r + 1; c < n; c++) {
+      sum = complexSub(sum, complexMul(M[r][c], x[c]));
+    }
+    const diag = M[r][r];
+    x[r] = Math.hypot(diag.re, diag.im) < 1e-14 ? { re: 0, im: 0 } : complexDiv(sum, diag);
+  }
+  return x;
 }
 
 export function formatPoly(coeffs: number[], variable = 's'): string {
@@ -510,12 +574,9 @@ export function discretizePidTustin(kp: number, ki: number, kd: number, ts = 0.0
   };
 }
 
-/**
- * Evaluate Frequency Response (Bode & Nyquist) for arbitrary L(s) = openLoopNum / openLoopDen
- */
-export function computeFrequencyResponse(
-  openLoopNum: number[],
-  openLoopDen: number[]
+export function extractBodeAndMargins(
+  samples: { omega: number; L: ComplexNumber }[],
+  originPoles = 0
 ): {
   bodeData: BodePoint[];
   gainMarginDb: number;
@@ -524,24 +585,11 @@ export function computeFrequencyResponse(
   phaseCrossoverFreq: number;
 } {
   const bodeData: BodePoint[] = [];
-  const numFreq = 240;
   let prevRawPhase = 0;
   let unwrappedOffset = 0;
 
-  // Check number of integrators at origin in openLoopDen
-  let originPoles = 0;
-  for (let i = openLoopDen.length - 1; i >= 0; i--) {
-    if (Math.abs(openLoopDen[i]) < 1e-10) originPoles++;
-    else break;
-  }
-
-  for (let i = 0; i < numFreq; i++) {
-    const logW = -1 + (4 * i) / (numFreq - 1); // 0.1 .. 1000 rad/s
-    const omega = Math.pow(10, logW);
-    const s: ComplexNumber = { re: 0, im: omega };
-    const nVal = polyEvalComplex(openLoopNum, s);
-    const dVal = polyEvalComplex(openLoopDen, s);
-    const L = complexDiv(nVal, dVal);
+  for (let i = 0; i < samples.length; i++) {
+    const { omega, L } = samples[i];
     const mag = Math.hypot(L.re, L.im);
     const magDb = 20 * Math.log10(Math.max(mag, 1e-12));
     let rawPhase = (Math.atan2(L.im, L.re) * 180) / Math.PI;
@@ -573,7 +621,6 @@ export function computeFrequencyResponse(
     });
   }
 
-  // Gain Crossover (0 dB) -> Phase Margin
   let gainCrossoverFreq = 0;
   let phaseMarginDeg = 90;
   let foundGC = false;
@@ -593,7 +640,6 @@ export function computeFrequencyResponse(
     phaseMarginDeg = bodeData[0]?.magDb < 0 ? 90 : 45;
   }
 
-  // Phase Crossover (-180 deg) -> Gain Margin
   let phaseCrossoverFreq = Infinity;
   let gainMarginDb = Infinity;
   for (let i = 1; i < bodeData.length; i++) {
@@ -618,6 +664,121 @@ export function computeFrequencyResponse(
 }
 
 /**
+ * Evaluate Frequency Response (Bode & Nyquist) for arbitrary L(s) = openLoopNum / openLoopDen
+ */
+export function computeFrequencyResponse(
+  openLoopNum: number[],
+  openLoopDen: number[]
+): {
+  bodeData: BodePoint[];
+  gainMarginDb: number;
+  phaseMarginDeg: number;
+  gainCrossoverFreq: number;
+  phaseCrossoverFreq: number;
+} {
+  const numFreq = 240;
+  let originPoles = 0;
+  for (let i = openLoopDen.length - 1; i >= 0; i--) {
+    if (Math.abs(openLoopDen[i]) < 1e-10) originPoles++;
+    else break;
+  }
+
+  const samples: { omega: number; L: ComplexNumber }[] = [];
+  for (let i = 0; i < numFreq; i++) {
+    const logW = -1 + (4 * i) / (numFreq - 1);
+    const omega = Math.pow(10, logW);
+    const s: ComplexNumber = { re: 0, im: omega };
+    const nVal = polyEvalComplex(openLoopNum, s);
+    const dVal = polyEvalComplex(openLoopDen, s);
+    samples.push({ omega, L: complexDiv(nVal, dVal) });
+  }
+
+  return extractBodeAndMargins(samples, originPoles);
+}
+
+/**
+ * Compute Evans Root Locus trajectories for 1 + K * (openLoopNum(s) / openLoopDen(s)) = 0
+ * Sweeps K logarithmically from 0.02 to 25.0 and tracks branches via nearest-pole assignment.
+ */
+export function computeRootLocus(
+  openLoopNum: number[],
+  openLoopDen: number[]
+): RootLocusData {
+  const numClean = trimLeadingZeros(openLoopNum);
+  const denClean = trimLeadingZeros(openLoopDen);
+  const openLoopPoles = findPolyRoots(denClean);
+  const openLoopZeros = findPolyRoots(numClean);
+  const currentPoles = findPolyRoots(polyAdd(denClean, numClean));
+
+  const nPoles = openLoopPoles.length;
+  if (nPoles === 0) {
+    return { openLoopPoles, openLoopZeros, branches: [], currentPoles };
+  }
+
+  const kSteps = 56;
+  const kValues: number[] = [];
+  for (let i = 0; i < kSteps; i++) {
+    const frac = i / (kSteps - 1);
+    kValues.push(0.02 * Math.pow(1250, frac)); // 0.02 .. 25.0
+  }
+
+  const branches: RootLocusBranch[] = Array.from({ length: nPoles }, () => ({
+    kValues: [],
+    points: [],
+  }));
+
+  let prevRoots = [...openLoopPoles];
+
+  for (const k of kValues) {
+    const charPoly = polyAdd(denClean, polyScale(numClean, k));
+    const roots = findPolyRoots(charPoly);
+    if (roots.length === 0) continue;
+
+    // Greedy nearest-neighbor matching from prevRoots to current roots so trajectories stay smooth
+    const used = new Array(roots.length).fill(false);
+    const matched: ComplexNumber[] = new Array(prevRoots.length);
+
+    const pairs: { pIdx: number; rIdx: number; dist: number }[] = [];
+    for (let pi = 0; pi < prevRoots.length; pi++) {
+      for (let ri = 0; ri < roots.length; ri++) {
+        pairs.push({
+          pIdx: pi,
+          rIdx: ri,
+          dist: Math.hypot(prevRoots[pi].re - roots[ri].re, prevRoots[pi].im - roots[ri].im),
+        });
+      }
+    }
+    pairs.sort((a, b) => a.dist - b.dist);
+
+    const pAssigned = new Array(prevRoots.length).fill(false);
+    for (const pair of pairs) {
+      if (pAssigned[pair.pIdx] || used[pair.rIdx]) continue;
+      pAssigned[pair.pIdx] = true;
+      used[pair.rIdx] = true;
+      matched[pair.pIdx] = roots[pair.rIdx];
+    }
+
+    for (let pi = 0; pi < prevRoots.length; pi++) {
+      if (!pAssigned[pi]) {
+        const fallbackIdx = used.findIndex((u) => !u);
+        matched[pi] = fallbackIdx >= 0 ? roots[fallbackIdx] : prevRoots[pi];
+        if (fallbackIdx >= 0) used[fallbackIdx] = true;
+      }
+      branches[pi]?.kValues.push(k);
+      branches[pi]?.points.push(matched[pi]);
+    }
+    prevRoots = matched;
+  }
+
+  return {
+    openLoopPoles,
+    openLoopZeros,
+    branches,
+    currentPoles,
+  };
+}
+
+/**
  * Deterministic CRC-16/CCITT-FALSE checksum for HIL packets
  */
 export function computeCrc16(bytes: number[]): string {
@@ -631,93 +792,172 @@ export function computeCrc16(bytes: number[]): string {
   return `0x${crc.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
-export function generateStm32CppCode(kp: number, ki: number, kd: number, ts = 0.001): string {
-  const { num, den } = discretizePidTustin(kp, ki, kd, ts);
-  return `/**
- * Feedback Loop Studio v1.4.0 - Auto-Generated STM32F405 HAL Firmware
- * Bilinear (Tustin) Discrete PID Controller @ Fs = ${(1 / ts).toFixed(0)} Hz (Ts = ${ts} s)
- * Continuous Gains: Kp = ${kp.toFixed(2)}, Ki = ${ki.toFixed(2)}, Kd = ${kd.toFixed(2)}
- */
-#include "stm32f4xx_hal.h"
-
-typedef struct {
-  float b0, b1, b2;
-  float a1, a2;
-  float e[3];
-  float u[3];
-  float out_min, out_max;
-} TustinPID_t;
-
-static TustinPID_t g_pid = {
-  .b0 = ${num[0].toFixed(6)}f, .b1 = ${num[1].toFixed(6)}f, .b2 = ${num[2].toFixed(6)}f,
-  .a1 = ${den[1].toFixed(6)}f, .a2 = ${den[2].toFixed(6)}f,
-  .e = {0.0f, 0.0f, 0.0f},
-  .u = {0.0f, 0.0f, 0.0f},
-  .out_min = 0.0f,
-  .out_max = 100.0f
-};
-
-extern ADC_HandleTypeDef hadc1;
-extern TIM_HandleTypeDef htim1;
-extern volatile float g_setpoint_r;
-
-void TIM2_IRQHandler(void) {
-  if (__HAL_TIM_GET_FLAG(&htim1, TIM_FLAG_UPDATE)) {
-    __HAL_TIM_CLEAR_IT(&htim1, TIM_IT_UPDATE);
-
-    float y_meas = (HAL_ADC_GetValue(&hadc1) * 3.3f) / 4095.0f;
-    g_pid.e[0] = g_setpoint_r - y_meas;
-
-    float u_next = g_pid.b0 * g_pid.e[0] + g_pid.b1 * g_pid.e[1] + g_pid.b2 * g_pid.e[2]
-                 - g_pid.a1 * g_pid.u[1] - g_pid.a2 * g_pid.u[2];
-
-    if (u_next > g_pid.out_max) u_next = g_pid.out_max;
-    if (u_next < g_pid.out_min) u_next = g_pid.out_min;
-
-    g_pid.e[2] = g_pid.e[1]; g_pid.e[1] = g_pid.e[0];
-    g_pid.u[2] = g_pid.u[1]; g_pid.u[1] = u_next;
-
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, (uint32_t)(u_next * 41.99f));
-  }
-}`;
+export interface CppCodegenContext {
+  kp: number;
+  ki: number;
+  kd: number;
+  ts?: number;
+  uMin?: number;
+  uMax?: number;
+  sensorGain?: number;
+  ffGain?: number;
+  filterN?: number;
+  projectFilename?: string;
+  closedLoopNum?: number[];
+  closedLoopDen?: number[];
+  plantNum?: number[];
+  plantDen?: number[];
+  isMultiLoop?: boolean;
 }
 
-export function generateVerilogCode(kp: number, ki: number, kd: number, ts = 0.001): string {
-  const toQ16 = (val: number) => {
-    const scaled = Math.round(val * 65536);
-    const hex = (scaled >>> 0).toString(16).toUpperCase().padStart(8, '0');
-    return `32'h${hex}`;
-  };
-  const { num } = discretizePidTustin(kp, ki, kd, ts);
-  return `// Feedback Loop Studio v1.4.0 - Fixed-Point Q16.16 Verilog RTL
-// Tustin Discrete PID Controller (Kp=${kp.toFixed(2)}, Ki=${ki.toFixed(2)}, Kd=${kd.toFixed(2)})
-module pid_controller #(
-  parameter signed [31:0] B0 = ${toQ16(num[0])}, // ${num[0].toFixed(4)}
-  parameter signed [31:0] B1 = ${toQ16(num[1])}, // ${num[1].toFixed(4)}
-  parameter signed [31:0] B2 = ${toQ16(num[2])}  // ${num[2].toFixed(4)}
-)(
-  input  wire               clk,
-  input  wire               rst_n,
-  input  wire               sample_en,
-  input  wire signed [31:0] err_in,    // Q16.16 error e[k]
-  output reg  signed [31:0] ctrl_out   // Q16.16 control u[k]
-);
-  reg signed [31:0] e1, e2, u2;
-  reg signed [63:0] mac_acc;
+export function generateStm32CppCode(ctx: CppCodegenContext): string {
+  const kp = ctx.kp;
+  const ki = ctx.ki;
+  const kd = ctx.kd;
+  const ts = Math.max(0.0001, ctx.ts ?? 0.001);
+  const uMin = ctx.uMin ?? -12.0;
+  const uMax = ctx.uMax ?? 12.0;
+  const sensorGain = ctx.sensorGain ?? 1.0;
+  const ffGain = ctx.ffGain ?? 0.0;
+  const filterN = Math.max(5.0, ctx.filterN ?? 80.0);
+  const { num, den } = discretizePidTustin(kp, ki, kd, ts);
+  const plantStr =
+    ctx.plantNum && ctx.plantDen
+      ? `(${formatPoly(ctx.plantNum)}) / (${formatPoly(ctx.plantDen)})`
+      : '1 / (s^2 + 2s + 4)';
+  const clStr =
+    ctx.closedLoopNum && ctx.closedLoopDen
+      ? `(${formatPoly(ctx.closedLoopNum)}) / (${formatPoly(ctx.closedLoopDen)})`
+      : 'Closed-Loop Transfer Function';
 
-  always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      e1 <= 32'sd0; e2 <= 32'sd0;
-      u2 <= 32'sd0; ctrl_out <= 32'sd0;
-    end else if (sample_en) begin
-      mac_acc  <= (B0 * err_in) + (B1 * e1) + (B2 * e2) + (u2 <<< 16);
-      ctrl_out <= mac_acc >>> 16;
-      e2 <= e1;
-      e1 <= err_in;
-      u2 <= ctrl_out;
-    end
-  end
-endmodule`;
+  return `/**
+ * Feedback Loop Studio — Generated STM32F405 HAL Control Firmware (C++17)
+ * Project   : ${ctx.projectFilename ?? 'Quad_Motor_HIL.csd'}${ctx.isMultiLoop ? ' (Multi-Loop / Feedforward)' : ''}
+ * Plant G(s): ${plantStr}
+ * Loop  T(s): ${clStr}
+ * Sample Fs : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s)
+ * Gains     : Kp = ${kp.toFixed(3)}, Ki = ${ki.toFixed(3)}, Kd = ${kd.toFixed(3)}, N = ${filterN.toFixed(1)} rad/s
+ * Tustin IIR: b = [${num.map((v) => v.toFixed(6)).join(', ')}], a = [${den.map((v) => v.toFixed(6)).join(', ')}]
+ */
+#include "stm32f4xx_hal.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace feedback_loop {
+
+struct ControlConfig {
+  float kp;
+  float ki;
+  float kd;
+  float filter_n;
+  float ts;
+  float ff_gain;
+  float sensor_gain;
+  float out_min;
+  float out_max;
+};
+
+class DiscretePidController {
+ public:
+  explicit constexpr DiscretePidController(const ControlConfig& cfg)
+      : cfg_(cfg),
+        i_acc_(0.0f),
+        d_state_(0.0f),
+        prev_err_(0.0f),
+        prev_meas_(0.0f) {}
+
+  void reset() noexcept {
+    i_acc_ = 0.0f;
+    d_state_ = 0.0f;
+    prev_err_ = 0.0f;
+    prev_meas_ = 0.0f;
+  }
+
+  // Bilinear (Tustin) step with filtered derivative & conditional anti-windup
+  float step(float setpoint_r, float y_meas_raw) noexcept {
+    const float y_fb = y_meas_raw * cfg_.sensor_gain;
+    const float err = setpoint_r - y_fb;
+
+    // Tustin trapezoidal integral increment
+    const float i_next = i_acc_ + 0.5f * cfg_.ki * cfg_.ts * (err + prev_err_);
+
+    // Exact ZOH exponential low-pass filtered derivative on error
+    const float alpha = 1.0f - std::exp(-cfg_.filter_n * cfg_.ts);
+    d_state_ += (err - d_state_) * alpha;
+    const float d_term = cfg_.kd * cfg_.filter_n * (err - d_state_);
+
+    // Optional feedforward term from reference R(s)
+    const float u_ff = cfg_.ff_gain * setpoint_r;
+    const float u_unsat = (cfg_.kp * err) + i_next + d_term + u_ff;
+    const float u_sat = std::clamp(u_unsat, cfg_.out_min, cfg_.out_max);
+
+    // Conditional integration clamping prevents windup on actuator saturation
+    if (!((u_unsat > cfg_.out_max && err > 0.0f) ||
+          (u_unsat < cfg_.out_min && err < 0.0f))) {
+      i_acc_ = i_next;
+    }
+
+    prev_err_ = err;
+    prev_meas_ = y_fb;
+    return u_sat;
+  }
+
+ private:
+  ControlConfig cfg_;
+  float i_acc_;
+  float d_state_;
+  float prev_err_;
+  float prev_meas_;
+};
+
+static inline uint16_t crc16_ccitt(const uint8_t* data, uint16_t len) noexcept {
+  uint16_t crc = 0xFFFFu;
+  for (uint16_t i = 0; i < len; ++i) {
+    crc ^= static_cast<uint16_t>(data[i]) << 8u;
+    for (uint8_t b = 0; b < 8; ++b) {
+      crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1u) ^ 0x1021u)
+                            : static_cast<uint16_t>(crc << 1u);
+    }
+  }
+  return crc;
+}
+
+static DiscretePidController g_controller({
+  .kp = ${kp.toFixed(4)}f,
+  .ki = ${ki.toFixed(4)}f,
+  .kd = ${kd.toFixed(4)}f,
+  .filter_n = ${filterN.toFixed(2)}f,
+  .ts = ${ts.toFixed(5)}f,
+  .ff_gain = ${ffGain.toFixed(4)}f,
+  .sensor_gain = ${sensorGain.toFixed(4)}f,
+  .out_min = ${uMin.toFixed(3)}f,
+  .out_max = ${uMax.toFixed(3)}f
+});
+
+}  // namespace feedback_loop
+
+extern ADC_HandleTypeDef hadc1;
+extern TIM_HandleTypeDef htim1;  // PWM actuator output
+extern TIM_HandleTypeDef htim2;  // Fixed-rate control loop interrupt
+extern volatile float g_setpoint_r;
+extern volatile float g_last_control_u;
+
+extern "C" void TIM2_IRQHandler(void) {
+  if (__HAL_TIM_GET_FLAG(&htim2, TIM_FLAG_UPDATE) != RESET &&
+      __HAL_TIM_GET_IT_SOURCE(&htim2, TIM_IT_UPDATE) != RESET) {
+    __HAL_TIM_CLEAR_IT(&htim2, TIM_IT_UPDATE);
+
+    const float y_adc = (static_cast<float>(HAL_ADC_GetValue(&hadc1)) * 3.3f) / 4095.0f;
+    const float u_cmd = feedback_loop::g_controller.step(g_setpoint_r, y_adc);
+    g_last_control_u = u_cmd;
+
+    const float u_span = ${Math.max(0.01, uMax - uMin).toFixed(3)}f;
+    const float norm = std::clamp((u_cmd - (${uMin.toFixed(3)}f)) / u_span, 0.0f, 1.0f);
+    const uint32_t arr = __HAL_TIM_GET_AUTORELOAD(&htim1);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, static_cast<uint32_t>(norm * static_cast<float>(arr)));
+  }
+}`;
 }
 
 export function parsePolyInput(str: string, fallback: number[]): number[] {

@@ -126,7 +126,7 @@ export const HelpModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       >
         <div className="h-[42px] px-4 bg-[#F3F3F3] border-b border-[#E0E0E0] flex items-center justify-between">
           <span className="text-[13.5px] font-semibold text-[#242424]">
-            Feedback Loop Studio v1.4.0 — Quick Guide
+            Feedback Loop Studio — Quick Guide
           </span>
           <button
             type="button"
@@ -173,7 +173,9 @@ export const ExpandedPlotsModal: React.FC<{
   onClose: () => void;
   analysis: StabilityAnalysis;
   simTime: number;
-}> = ({ open, onClose, analysis, simTime }) => {
+  baselineStepData?: StabilityAnalysis['stepData'] | null;
+  robustnessEnvelope?: import('../types/control').RobustnessEnvelopePoint[] | null;
+}> = ({ open, onClose, analysis, simTime, baselineStepData = null, robustnessEnvelope = null }) => {
   const [showRef, setShowRef] = useState(true);
   const [showControl, setShowControl] = useState(false);
   const [showError, setShowError] = useState(false);
@@ -229,6 +231,9 @@ export const ExpandedPlotsModal: React.FC<{
             />
             <span className="text-[#008272]">Error e(t)</span>
           </label>
+          <span className="ml-auto text-[11px] text-[#616161]">
+            Click Step plot to place A / B measurement cursors
+          </span>
         </div>
 
         <div className="p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -243,6 +248,8 @@ export const ExpandedPlotsModal: React.FC<{
               showRef={showRef}
               showControl={showControl}
               showError={showError}
+              baselineStepData={baselineStepData}
+              robustnessEnvelope={robustnessEnvelope}
               large
             />
           </div>

@@ -1,20 +1,33 @@
 import {
+  complexAdd,
+  complexDiv,
+  complexMul,
+  complexSub,
   computeFrequencyResponse,
   discretizePidTustin,
+  extractBodeAndMargins,
   findPolyRoots,
   getBlockTransferFunction,
   polyAdd,
+  polyEvalComplex,
   polyMul,
+  polyScale,
   polySub,
+  solveComplexLinearSystem,
   trimLeadingZeros,
 } from './controlMath';
 import { SOURCE_KINDS, SINK_KINDS } from '../data/defaultDiagram';
 import type {
+  ComplexNumber,
   DiagramBlock,
   DiagramWire,
+  DisturbanceConfig,
+  RobustnessEnvelopePoint,
+  RobustnessSweepResult,
   SolverMethod,
   StabilityAnalysis,
   StepPoint,
+  TuningMethod,
 } from '../types/control';
 
 interface CanonicalStateSpace {
@@ -100,7 +113,6 @@ function stepCanonicalSS(ss: CanonicalStateSpace, u: number, dt: number, solver:
     return;
   }
 
-  // RK4 / RK45 sub-stepped
   const sub = solver === 'RK45' ? 2 : 1;
   const h = dt / sub;
   for (let s = 0; s < sub; s++) {
@@ -143,11 +155,9 @@ interface BlockRuntime {
     | 'passthrough';
   ss?: CanonicalStateSpace;
   modelSs?: CanonicalStateSpace;
-  // PID / Derivative states
   integral: number;
   derivState: number;
   prevInput: number;
-  // Rate limiter / ZOH / Delay / Backlash / Hysteresis states
   lastOutput: number;
   lastSampleTime: number;
   delayBuffer: number[];
@@ -255,6 +265,14 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
   }
 }
 
+function isStrictlyProperBlock(rt: BlockRuntime): boolean {
+  if (rt.mode === 'lti' && rt.ss) return rt.ss.order > 0 && Math.abs(rt.ss.D) < 1e-10;
+  if (rt.mode === 'fopdt' || rt.mode === 'delay' || rt.mode === 'zoh' || rt.mode === 'integrator_antiwindup') {
+    return true;
+  }
+  return false;
+}
+
 function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: number, dt: number): number {
   const p = rt.block.params;
   switch (rt.mode) {
@@ -304,7 +322,6 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
     }
 
     case 'smith_predictor': {
-      // Internal dead-time compensation: e_eff = e - (y_model_undelayed - y_model_delayed)
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
       const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, rt.lastOutput) : 0;
@@ -493,7 +510,6 @@ function advanceBlockRuntime(
       const hi = p.satMax ?? 5;
       const nextInt = rt.integral + 0.5 * (inputVal + rt.prevInput) * dt;
       const nextOut = k * nextInt;
-      // Conditional integration clamping (stop integrating when saturated & driving further)
       if (!((nextOut > hi && inputVal > 0) || (nextOut < lo && inputVal < 0))) {
         rt.integral = nextInt;
       }
@@ -519,6 +535,7 @@ function advanceBlockRuntime(
     case 'abs_block':
     case 'bias_block':
     case 'pwm_dac_out':
+    case 'passthrough':
       rt.lastOutput = outputVal;
       break;
 
@@ -592,37 +609,404 @@ function evalSourceSignal(block: DiagramBlock | undefined, t: number): number {
   }
 }
 
+const PLANT_KINDS = new Set([
+  'plant_tf',
+  'first_order_delay',
+  'double_integrator',
+  'dc_motor',
+  'rlc_circuit',
+  'mass_spring_damper',
+  'inverted_pendulum',
+  'transfer_function',
+  'first_order',
+  'second_order',
+  'state_space',
+]);
+
+const CONTROLLER_KINDS = new Set([
+  'pid_controller',
+  'pi_controller',
+  'pd_controller',
+  'pid_2dof',
+  'digital_pid',
+  'smith_predictor',
+  'lqr',
+  'sliding_mode',
+  'bang_bang',
+  'lead_lag',
+]);
+
+const PID_TUNABLE_KINDS = new Set([
+  'pid_controller',
+  'pi_controller',
+  'pd_controller',
+  'pid_2dof',
+  'digital_pid',
+  'smith_predictor',
+]);
+
+function getWireSign(targetBlock: DiagramBlock | undefined, wire: DiagramWire): 1 | -1 {
+  if (!targetBlock || targetBlock.kind !== 'summing_point') return 1;
+  const signs = targetBlock.params.signs ?? '+-';
+  if (signs === '++') return 1;
+  if (signs === '--') return -1;
+  return wire.toPort === 'minus' ? -1 : 1;
+}
+
 /**
- * Compile block diagram graph (blocks + wires) into forward/feedback chains,
- * compute exact symbolic T(s) & L(s), frequency response, poles, and run time-domain ODE simulation.
+ * Evaluate exact Multi-Loop Bode & Nyquist Open-Loop Return Ratio L(jω) using nodal linear algebra
+ * (breaks feedback incoming into primary outer summing point & excites unit test signal).
+ */
+function computeMultiLoopFrequencyResponse(
+  blocks: DiagramBlock[],
+  wires: DiagramWire[],
+  outerSum: DiagramBlock,
+  primarySourceId: string | undefined
+) {
+  const activeBlocks = blocks.filter((b) => !SINK_KINDS.has(b.kind));
+  const idxMap = new Map<string, number>();
+  activeBlocks.forEach((b, idx) => idxMap.set(b.id, idx));
+
+  const outerIdx = idxMap.get(outerSum.id);
+  if (outerIdx === undefined) {
+    return computeFrequencyResponse([1], [1, 2, 4]);
+  }
+
+  // Incoming feedback edges to outerSum (excluding source inputs and feedforward inputs)
+  const fbToOuter = wires.filter(
+    (w) =>
+      w.toBlockId === outerSum.id &&
+      w.fromBlockId !== primarySourceId &&
+      !SOURCE_KINDS.has(blocks.find((b) => b.id === w.fromBlockId)?.kind ?? '')
+  );
+
+  const numFreq = 240;
+  const samples: { omega: number; L: ComplexNumber }[] = [];
+
+  for (let i = 0; i < numFreq; i++) {
+    const logW = -1 + (4 * i) / (numFreq - 1);
+    const omega = Math.pow(10, logW);
+    const s: ComplexNumber = { re: 0, im: omega };
+    const n = activeBlocks.length;
+
+    const G: ComplexNumber[] = activeBlocks.map((blk) => {
+      if (SOURCE_KINDS.has(blk.kind) || blk.kind === 'summing_point') {
+        return { re: 1, im: 0 };
+      }
+      const tf = getBlockTransferFunction(blk);
+      return complexDiv(polyEvalComplex(tf.num, s), polyEvalComplex(tf.den, s));
+    });
+
+    // Build (I - M) X = b with outerSum feedback broken and unit excitation injected at outerSum
+    const A: ComplexNumber[][] = Array.from({ length: n }, (_, r) =>
+      Array.from({ length: n }, (__, c) => ({ re: r === c ? 1 : 0, im: 0 }))
+    );
+    const b: ComplexNumber[] = Array.from({ length: n }, () => ({ re: 0, im: 0 }));
+    b[outerIdx] = { re: 1, im: 0 };
+
+    for (const w of wires) {
+      const fromIdx = idxMap.get(w.fromBlockId);
+      const toIdx = idxMap.get(w.toBlockId);
+      if (fromIdx === undefined || toIdx === undefined) continue;
+      const fromBlk = activeBlocks[fromIdx];
+      const toBlk = activeBlocks[toIdx];
+      if (SOURCE_KINDS.has(fromBlk.kind)) continue;
+      // Break outer feedback return at outerSum so we measure open-loop return ratio L(jω)
+      if (toBlk.id === outerSum.id && fbToOuter.some((fw) => fw.id === w.id)) continue;
+
+      const sign = getWireSign(toBlk, w);
+      const gainTerm = complexMul(G[toIdx], { re: sign, im: 0 });
+      A[toIdx][fromIdx] = complexSub(A[toIdx][fromIdx], gainTerm);
+    }
+
+    const X = solveComplexLinearSystem(A, b);
+    let Lval: ComplexNumber = { re: 0, im: 0 };
+    for (const fw of fbToOuter) {
+      const fIdx = idxMap.get(fw.fromBlockId);
+      if (fIdx === undefined) continue;
+      const sign = getWireSign(outerSum, fw); // typically -1
+      // Return ratio L(jω) = -sign * X[from] (since closed-loop char eq is 1 + L = 0 for neg feedback)
+      Lval = complexAdd(Lval, complexMul(X[fIdx], { re: -sign, im: 0 }));
+    }
+    samples.push({ omega, L: Lval });
+  }
+
+  return extractBodeAndMargins(samples, 1);
+}
+
+/**
+ * Rational signal-flow reduction for symbolic T(s) & L(s) covering Cascade loops + Feedforward
+ */
+function reduceMultiLoopSymbolic(
+  blocks: DiagramBlock[],
+  wires: DiagramWire[],
+  primarySourceId: string | undefined,
+  outerSum: DiagramBlock | undefined,
+  outputBlockId: string | undefined
+): {
+  forwardNum: number[];
+  forwardDen: number[];
+  feedbackNum: number[];
+  feedbackDen: number[];
+  openLoopNum: number[];
+  openLoopDen: number[];
+  closedLoopNum: number[];
+  closedLoopDen: number[];
+} {
+  type Rat = { num: number[]; den: number[] };
+  const addRat = (a: Rat, b: Rat): Rat => ({
+    num: trimLeadingZeros(polyAdd(polyMul(a.num, b.den), polyMul(b.num, a.den))),
+    den: trimLeadingZeros(polyMul(a.den, b.den)),
+  });
+  const mulRat = (a: Rat, b: Rat): Rat => ({
+    num: trimLeadingZeros(polyMul(a.num, b.num)),
+    den: trimLeadingZeros(polyMul(a.den, b.den)),
+  });
+  const feedbackRat = (fwd: Rat, fb: Rat, sign: -1 | 1): Rat => ({
+    num: trimLeadingZeros(polyMul(fwd.num, fb.den)),
+    den: trimLeadingZeros(
+      sign === -1
+        ? polyAdd(polyMul(fwd.den, fb.den), polyMul(fwd.num, fb.num))
+        : polySub(polyMul(fwd.den, fb.den), polyMul(fwd.num, fb.num))
+    ),
+  });
+
+  const blockMap = new Map(blocks.map((b) => [b.id, b]));
+  const sumBlocks = blocks.filter((b) => b.kind === 'summing_point');
+
+  // Helper: compose series chain from startId up to (excluding) stopIds along non-sink path
+  const collectChain = (startId: string, stopIds: Set<string>): DiagramBlock[] => {
+    const res: DiagramBlock[] = [];
+    const seen = new Set<string>();
+    let curId: string | undefined = startId;
+    while (curId && !seen.has(curId) && !stopIds.has(curId)) {
+      seen.add(curId);
+      const blk = blockMap.get(curId);
+      if (!blk || SINK_KINDS.has(blk.kind)) break;
+      res.push(blk);
+      const outs = wires.filter((w) => w.fromBlockId === curId && !SINK_KINDS.has(blockMap.get(w.toBlockId)?.kind ?? ''));
+      const next = outs.find((w) => w.toPort === 'in') ?? outs[0];
+      curId = next?.toBlockId;
+    }
+    return res;
+  };
+
+  const chainToRat = (chain: DiagramBlock[]): Rat => {
+    let r: Rat = { num: [1], den: [1] };
+    for (const b of chain) {
+      if (b.kind === 'summing_point' || SOURCE_KINDS.has(b.kind)) continue;
+      const tf = getBlockTransferFunction(b);
+      r = mulRat(r, { num: tf.num, den: tf.den });
+    }
+    return r;
+  };
+
+  // Detect Inner Cascade Loop (second summing point fed from outer loop path)
+  const innerSum = sumBlocks.find((s) => s.id !== outerSum?.id);
+  const stopAllSums = new Set(sumBlocks.map((s) => s.id));
+
+  if (outerSum && innerSum) {
+    // Check if innerSum has feedback (inner loop) OR feedforward (parallel addition from primarySource)
+    const innerInputs = wires.filter((w) => w.toBlockId === innerSum.id);
+    const hasFfFromSource = innerInputs.some(
+      (w) =>
+        w.fromBlockId === primarySourceId ||
+        blocks.some(
+          (b) =>
+            b.id === w.fromBlockId &&
+            b.kind === 'feedforward_gain'
+        )
+    );
+
+    if (hasFfFromSource) {
+      // Feedforward + Feedback topology: Source -> outerSum -> G_ctrl -> innerSum -> G_plant -> output
+      // Plus Source -> (optional FF block) -> innerSum
+      const outerOutWire = wires.find((w) => w.fromBlockId === outerSum.id);
+      const ctrlChain = outerOutWire ? collectChain(outerOutWire.toBlockId, stopAllSums) : [];
+      const Gctrl = chainToRat(ctrlChain);
+
+      const innerOutWire = wires.find((w) => w.fromBlockId === innerSum.id);
+      const plantChain = innerOutWire ? collectChain(innerOutWire.toBlockId, stopAllSums) : [];
+      const Gplant = chainToRat(plantChain);
+
+      // Find feedforward branch from primarySource to innerSum
+      let Gff: Rat = { num: [0], den: [1] };
+      if (primarySourceId) {
+        const srcOuts = wires.filter((w) => w.fromBlockId === primarySourceId && w.toBlockId !== outerSum.id);
+        for (const so of srcOuts) {
+          const ffChain = collectChain(so.toBlockId, stopAllSums);
+          if (ffChain.some((b) => SOURCE_KINDS.has(b.kind))) continue;
+          const arrivesAtInner = wires.some(
+            (w) =>
+              w.toBlockId === innerSum.id &&
+              (w.fromBlockId === so.fromBlockId || ffChain.some((b) => b.id === w.fromBlockId))
+          );
+          if (arrivesAtInner) {
+            const ffRat = chainToRat(ffChain);
+            Gff = addRat(Gff, ffRat);
+          }
+        }
+      }
+
+      // Trace feedback to outerSum
+      const fbWire = wires.find(
+        (w) =>
+          w.toBlockId === outerSum.id &&
+          w.fromBlockId !== primarySourceId &&
+          !SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')
+      );
+      let H: Rat = { num: [1], den: [1] };
+      if (fbWire) {
+        const fbSrc = blockMap.get(fbWire.fromBlockId);
+        if (fbSrc && fbSrc.id !== outputBlockId && !plantChain.some((b) => b.id === fbSrc.id)) {
+          H = chainToRat([fbSrc]);
+        }
+      }
+
+      // Open-loop return ratio L = Gctrl * Gplant * H
+      // Closed-loop T(s) = (Gctrl + Gff) * Gplant / (1 + Gctrl * Gplant * H)
+      const openLoop = mulRat(mulRat(Gctrl, Gplant), H);
+      const loopDen = polyAdd(openLoop.den, openLoop.num);
+      const combinedFwd = addRat(Gctrl, Gff);
+      const effNum = polyMul(mulRat(combinedFwd, Gplant).num, H.den);
+      const effDen = polyMul(combinedFwd.den, loopDen);
+
+      return {
+        forwardNum: mulRat(Gctrl, Gplant).num,
+        forwardDen: mulRat(Gctrl, Gplant).den,
+        feedbackNum: H.num,
+        feedbackDen: H.den,
+        openLoopNum: openLoop.num,
+        openLoopDen: openLoop.den,
+        closedLoopNum: trimLeadingZeros(effNum),
+        closedLoopDen: trimLeadingZeros(effDen),
+      };
+    }
+
+    // Cascade Inner/Outer Loop: outerSum -> G_outer -> innerSum -> G_inner -> [inner takeoff] -> G_post -> output
+    const outerOutWire = wires.find((w) => w.fromBlockId === outerSum.id);
+    const outerCtrlChain = outerOutWire ? collectChain(outerOutWire.toBlockId, stopAllSums) : [];
+    const Gouter = chainToRat(outerCtrlChain);
+
+    const innerOutWire = wires.find((w) => w.fromBlockId === innerSum.id);
+    const fullInnerChain = innerOutWire ? collectChain(innerOutWire.toBlockId, stopAllSums) : [];
+
+    // Inner feedback
+    const innerFbWire = wires.find(
+      (w) => w.toBlockId === innerSum.id && !outerCtrlChain.some((b) => b.id === w.fromBlockId) && w.fromBlockId !== outerSum.id
+    );
+    let Hinner: Rat = { num: [1], den: [1] };
+    let innerSplitIdx = fullInnerChain.length - 1;
+    if (innerFbWire) {
+      const fbBlk = blockMap.get(innerFbWire.fromBlockId);
+      if (fbBlk && !fullInnerChain.some((b) => b.id === fbBlk.id)) {
+        Hinner = chainToRat([fbBlk]);
+        const takeoffIdx = fullInnerChain.findIndex((b) =>
+          wires.some((w) => w.fromBlockId === b.id && w.toBlockId === fbBlk.id)
+        );
+        if (takeoffIdx >= 0) innerSplitIdx = takeoffIdx;
+      } else {
+        const directIdx = fullInnerChain.findIndex((b) => b.id === innerFbWire.fromBlockId);
+        if (directIdx >= 0) innerSplitIdx = directIdx;
+      }
+    }
+
+    const innerCoreChain = fullInnerChain.slice(0, innerSplitIdx + 1);
+    const postInnerChain = fullInnerChain.slice(innerSplitIdx + 1);
+    const Ginner = chainToRat(innerCoreChain);
+    const Gpost = chainToRat(postInnerChain);
+
+    const innerSign: -1 | 1 = (innerSum.params.signs ?? '+-') === '++' ? 1 : -1;
+    const Tinner = innerFbWire ? feedbackRat(Ginner, Hinner, innerSign) : Ginner;
+
+    // Outer feedback
+    const outerFbWire = wires.find(
+      (w) =>
+        w.toBlockId === outerSum.id &&
+        w.fromBlockId !== primarySourceId &&
+        !SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')
+    );
+    let Houter: Rat = { num: [1], den: [1] };
+    if (outerFbWire) {
+      const fbBlk = blockMap.get(outerFbWire.fromBlockId);
+      if (fbBlk && !fullInnerChain.some((b) => b.id === fbBlk.id)) {
+        Houter = chainToRat([fbBlk]);
+      }
+    }
+
+    const fwdTotal = mulRat(mulRat(Gouter, Tinner), Gpost);
+    const openLoop = mulRat(fwdTotal, Houter);
+    const outerSign: -1 | 1 = (outerSum.params.signs ?? '+-') === '++' ? 1 : -1;
+    const closedLoop = outerFbWire ? feedbackRat(fwdTotal, Houter, outerSign) : fwdTotal;
+
+    return {
+      forwardNum: fwdTotal.num,
+      forwardDen: fwdTotal.den,
+      feedbackNum: Houter.num,
+      feedbackDen: Houter.den,
+      openLoopNum: openLoop.num,
+      openLoopDen: openLoop.den,
+      closedLoopNum: closedLoop.num,
+      closedLoopDen: closedLoop.den,
+    };
+  }
+
+  return {
+    forwardNum: [1],
+    forwardDen: [1],
+    feedbackNum: [1],
+    feedbackDen: [1],
+    openLoopNum: [1],
+    openLoopDen: [1],
+    closedLoopNum: [1],
+    closedLoopDen: [1, 2, 4],
+  };
+}
+
+/**
+ * Compile block diagram graph (single-loop, cascade multi-loop, feedforward, disturbance)
+ * and execute real hybrid ODE simulation + Bode/Nyquist/Poles analysis.
  */
 export function analyzeDiagramGraph(
   blocks: DiagramBlock[],
   wires: DiagramWire[],
   simTime: number,
-  solver: SolverMethod
+  solver: SolverMethod,
+  disturbance?: DisturbanceConfig
 ): StabilityAnalysis {
   const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   const blockMap = new Map<string, DiagramBlock>();
   for (const b of blocks) blockMap.set(b.id, b);
 
-  // Adjacency out-wires
   const outWires = new Map<string, DiagramWire[]>();
+  const inWires = new Map<string, DiagramWire[]>();
   for (const w of wires) {
-    const arr = outWires.get(w.fromBlockId) ?? [];
-    arr.push(w);
-    outWires.set(w.fromBlockId, arr);
+    const outArr = outWires.get(w.fromBlockId) ?? [];
+    outArr.push(w);
+    outWires.set(w.fromBlockId, outArr);
+
+    const inArr = inWires.get(w.toBlockId) ?? [];
+    inArr.push(w);
+    inWires.set(w.toBlockId, inArr);
   }
 
-  // 1. Identify Source and Summing Point
+  // 1. Identify Primary Source and Summing Points
+  const sumBlocks = blocks.filter((b) => b.kind === 'summing_point');
+  const sumBlock = sumBlocks[0];
+
+  // Primary source is preferably connected directly to the first summing point
+  const primarySourceFromSum = sumBlock
+    ? (inWires.get(sumBlock.id) ?? [])
+        .map((w) => blockMap.get(w.fromBlockId))
+        .find((b) => b && SOURCE_KINDS.has(b.kind))
+    : undefined;
   const sourceBlock =
+    primarySourceFromSum ??
     blocks.find((b) => SOURCE_KINDS.has(b.kind) && (outWires.get(b.id)?.length ?? 0) > 0) ??
     blocks.find((b) => SOURCE_KINDS.has(b.kind));
 
-  const sumBlock = blocks.find((b) => b.kind === 'summing_point');
-
-  // 2. Trace Forward Path from Summing Point (or Source if open-loop)
+  // 2. Trace primary forward path (for metadata & single-loop symbolic fast-path)
   const forwardBlocks: DiagramBlock[] = [];
   const visitedFwd = new Set<string>();
   let cursor: DiagramBlock | undefined = sumBlock ?? sourceBlock;
@@ -630,19 +1014,16 @@ export function analyzeDiagramGraph(
   if (sumBlock) visitedFwd.add(sumBlock.id);
   if (sourceBlock) visitedFwd.add(sourceBlock.id);
 
-  // Follow primary forward path (excluding feedback-branch targets if multiple branches exist at plant output)
   while (cursor) {
     const edges = outWires.get(cursor.id) ?? [];
     if (edges.length === 0) break;
 
-    // Prefer non-sink, non-sensor forward edge first; if only sinks exist, pick scope
-    let nextEdge = edges.find((e) => {
+    const nextEdge = edges.find((e) => {
       const target = blockMap.get(e.toBlockId);
       return target && !visitedFwd.has(target.id) && target.kind !== 'sensor' && !SINK_KINDS.has(target.kind);
     });
 
     if (!nextEdge) {
-      // Check if there's a scope/bode_probe/webserial_out to record output
       const sinkEdge = edges.find((e) => {
         const target = blockMap.get(e.toBlockId);
         return target && SINK_KINDS.has(target.kind);
@@ -661,25 +1042,31 @@ export function analyzeDiagramGraph(
     cursor = nextBlk;
   }
 
-  // Filter out pure sink markers to get the forward processing blocks, keeping last dynamic block as plant output
-  const forwardActive = forwardBlocks.filter((b) => !SINK_KINDS.has(b.kind));
+  const forwardActive = forwardBlocks.filter((b) => !SINK_KINDS.has(b.kind) && b.kind !== 'summing_point');
   const scopeBlock = forwardBlocks.find((b) => b.kind === 'scope') ?? blocks.find((b) => b.kind === 'scope');
+  const scopeIncomingWire = scopeBlock ? (inWires.get(scopeBlock.id) ?? [])[0] : undefined;
+  const outputBlock =
+    (scopeIncomingWire ? blockMap.get(scopeIncomingWire.fromBlockId) : undefined) ??
+    [...forwardActive].reverse().find((b) => b.kind !== 'summing_point') ??
+    blocks.find((b) => PLANT_KINDS.has(b.kind));
 
-  // 3. Trace Feedback Path back to Summing Point's minus (or secondary in) port
+  // 3. Trace Primary Feedback Path back to primary Summing Point
   const feedbackBlocks: DiagramBlock[] = [];
   let hasFeedbackLoop = false;
   let feedbackSign: -1 | 1 = -1;
 
   if (sumBlock) {
     const incomingToSum = wires.filter(
-      (w) => w.toBlockId === sumBlock.id && w.fromBlockId !== sourceBlock?.id
+      (w) =>
+        w.toBlockId === sumBlock.id &&
+        w.fromBlockId !== sourceBlock?.id &&
+        !SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')
     );
     if (incomingToSum.length > 0) {
       hasFeedbackLoop = true;
       const sumSignCfg = sumBlock.params.signs ?? '+-';
       feedbackSign = sumSignCfg === '++' ? 1 : -1;
 
-      // Walk backwards from summing point input until reaching forward output block
       const fwdSet = new Set(forwardActive.map((b) => b.id));
       let fbWire: DiagramWire | undefined = incomingToSum[0];
       const visitedFb = new Set<string>();
@@ -696,147 +1083,222 @@ export function analyzeDiagramGraph(
     }
   }
 
-  // Fallback if user deleted all wires temporarily: use canonical blocks on canvas
+  // Topology classification
+  const hasFeedforward =
+    blocks.some((b) => b.kind === 'feedforward_gain') ||
+    (sourceBlock ? (outWires.get(sourceBlock.id)?.length ?? 0) > 1 : false);
+  const loopCount = sumBlocks.filter((sb) =>
+    wires.some(
+      (w) =>
+        w.toBlockId === sb.id &&
+        w.toPort === 'minus' &&
+        !SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')
+    )
+  ).length;
+  const isMultiLoop = sumBlocks.length > 1 || loopCount > 1 || hasFeedforward;
+
+  // Identify primary controller, plant, sensor
   const pidBlock =
-    forwardActive.find((b) =>
-      [
-        'pid_controller',
-        'pi_controller',
-        'pd_controller',
-        'pid_2dof',
-        'digital_pid',
-        'smith_predictor',
-        'lqr',
-      ].includes(b.kind)
-    ) ?? blocks.find((b) => b.kind === 'pid_controller');
+    forwardActive.find((b) => CONTROLLER_KINDS.has(b.kind)) ??
+    blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind) || b.kind === 'lqr') ??
+    blocks.find((b) => b.kind === 'pid_controller');
   const plantBlock =
-    [...forwardActive]
-      .reverse()
-      .find((b) =>
-        [
-          'plant_tf',
-          'first_order_delay',
-          'double_integrator',
-          'dc_motor',
-          'rlc_circuit',
-          'mass_spring_damper',
-          'inverted_pendulum',
-          'transfer_function',
-          'first_order',
-          'second_order',
-          'state_space',
-        ].includes(b.kind)
-      ) ?? blocks.find((b) => b.kind === 'plant_tf');
+    [...forwardActive].reverse().find((b) => PLANT_KINDS.has(b.kind)) ??
+    blocks.find((b) => PLANT_KINDS.has(b.kind)) ??
+    blocks.find((b) => b.kind === 'plant_tf');
   const sensorBlock =
     feedbackBlocks.find((b) => b.kind === 'sensor') ?? blocks.find((b) => b.kind === 'sensor');
 
-  // 4. Symbolic Polynomial Multiplication along Forward & Feedback paths
+  const nonlinearBlocks: string[] = [];
+  for (const blk of blocks) {
+    if (SOURCE_KINDS.has(blk.kind) || SINK_KINDS.has(blk.kind) || blk.kind === 'summing_point') continue;
+    const tf = getBlockTransferFunction(blk);
+    if (tf.isNonlinear) nonlinearBlocks.push(blk.title);
+  }
+
+  // 4. Symbolic Polynomial Reduction & Frequency Response
   let forwardNum = [1];
   let forwardDen = [1];
-  const nonlinearBlocks: string[] = [];
-
-  for (const blk of forwardActive) {
-    const tf = getBlockTransferFunction(blk);
-    if (tf.isNonlinear) nonlinearBlocks.push(blk.title);
-    forwardNum = polyMul(forwardNum, tf.num);
-    forwardDen = polyMul(forwardDen, tf.den);
-  }
-
   let feedbackNum = [1];
   let feedbackDen = [1];
-  for (const blk of feedbackBlocks) {
-    const tf = getBlockTransferFunction(blk);
-    if (tf.isNonlinear) nonlinearBlocks.push(blk.title);
-    feedbackNum = polyMul(feedbackNum, tf.num);
-    feedbackDen = polyMul(feedbackDen, tf.den);
-  }
+  let openLoopNum = [1];
+  let openLoopDen = [1];
+  let closedLoopNum = [1];
+  let closedLoopDen = [1, 2, 4];
 
-  const openLoopNum = polyMul(forwardNum, feedbackNum);
-  const openLoopDen = polyMul(forwardDen, feedbackDen);
+  if (!isMultiLoop) {
+    for (const blk of forwardActive) {
+      const tf = getBlockTransferFunction(blk);
+      forwardNum = polyMul(forwardNum, tf.num);
+      forwardDen = polyMul(forwardDen, tf.den);
+    }
+    for (const blk of feedbackBlocks) {
+      const tf = getBlockTransferFunction(blk);
+      feedbackNum = polyMul(feedbackNum, tf.num);
+      feedbackDen = polyMul(feedbackDen, tf.den);
+    }
+    openLoopNum = polyMul(forwardNum, feedbackNum);
+    openLoopDen = polyMul(forwardDen, feedbackDen);
 
-  let closedLoopNum: number[];
-  let closedLoopDen: number[];
-  if (hasFeedbackLoop) {
-    // T(s) = Forward / (1 - fbSign * Forward * Feedback) = (N_fwd * D_fb) / (D_fwd*D_fb - fbSign * N_fwd*N_fb)
-    closedLoopNum = polyMul(forwardNum, feedbackDen);
-    closedLoopDen =
-      feedbackSign === -1
-        ? polyAdd(openLoopDen, openLoopNum)
-        : polySub(openLoopDen, openLoopNum);
+    if (hasFeedbackLoop) {
+      closedLoopNum = polyMul(forwardNum, feedbackDen);
+      closedLoopDen =
+        feedbackSign === -1
+          ? polyAdd(openLoopDen, openLoopNum)
+          : polySub(openLoopDen, openLoopNum);
+    } else {
+      closedLoopNum = forwardNum;
+      closedLoopDen = forwardDen;
+    }
+    closedLoopNum = trimLeadingZeros(closedLoopNum);
+    closedLoopDen = trimLeadingZeros(closedLoopDen);
   } else {
-    closedLoopNum = forwardNum;
-    closedLoopDen = forwardDen;
+    const multiSym = reduceMultiLoopSymbolic(blocks, wires, sourceBlock?.id, sumBlock, outputBlock?.id);
+    forwardNum = multiSym.forwardNum;
+    forwardDen = multiSym.forwardDen;
+    feedbackNum = multiSym.feedbackNum;
+    feedbackDen = multiSym.feedbackDen;
+    openLoopNum = multiSym.openLoopNum;
+    openLoopDen = multiSym.openLoopDen;
+    closedLoopNum = multiSym.closedLoopNum;
+    closedLoopDen = multiSym.closedLoopDen;
   }
 
-  closedLoopNum = trimLeadingZeros(closedLoopNum);
-  closedLoopDen = trimLeadingZeros(closedLoopDen);
-
-  // 5. Time-Domain Block-by-Block Hybrid ODE Simulation
+  // 5. General Topological Signal-Flow Time-Domain Hybrid ODE Solver
   const dt = solver === 'Tustin' ? 0.004 : solver === 'Euler' ? 0.002 : 0.005;
   const totalT = Math.max(2.5, simTime);
   const steps = Math.min(2500, Math.round(totalT / dt));
   const actualDt = totalT / steps;
 
-  const fwdRuntimes = forwardActive.map((b) => createBlockRuntime(b, actualDt));
-  const fbRuntimes = feedbackBlocks.map((b) => createBlockRuntime(b, actualDt));
+  const runtimes = new Map<string, BlockRuntime>();
+  for (const b of blocks) {
+    runtimes.set(b.id, createBlockRuntime(b, actualDt));
+  }
+
+  // Order blocks for forward evaluation: Sources -> Strictly-Proper Dynamic/Plant -> Algebraic/Summing/Controllers -> Sinks
+  const nonSourceBlocks = blocks.filter((b) => !SOURCE_KINDS.has(b.kind) && !SINK_KINDS.has(b.kind));
+  const inDegree = new Map<string, number>();
+  const adjAlg = new Map<string, string[]>();
+  for (const b of nonSourceBlocks) {
+    inDegree.set(b.id, 0);
+    adjAlg.set(b.id, []);
+  }
+  for (const w of wires) {
+    const fromRt = runtimes.get(w.fromBlockId);
+    const toBlk = blockMap.get(w.toBlockId);
+    if (!fromRt || !toBlk) continue;
+    if (SOURCE_KINDS.has(fromRt.block.kind) || SINK_KINDS.has(toBlk.kind)) continue;
+    // Break algebraic dependency at strictly proper dynamic blocks (their t output depends only on state x(t))
+    if (isStrictlyProperBlock(fromRt)) continue;
+    // Break feedback return edges at summing points
+    if (toBlk.kind === 'summing_point' && w.toPort === 'minus') continue;
+
+    adjAlg.get(w.fromBlockId)?.push(w.toBlockId);
+    inDegree.set(w.toBlockId, (inDegree.get(w.toBlockId) ?? 0) + 1);
+  }
+
+  const topoQueue: string[] = [];
+  for (const b of nonSourceBlocks) {
+    if ((inDegree.get(b.id) ?? 0) === 0) topoQueue.push(b.id);
+  }
+  const evalOrder: DiagramBlock[] = [];
+  const placed = new Set<string>();
+  while (topoQueue.length > 0) {
+    const id = topoQueue.shift()!;
+    placed.add(id);
+    const blk = blockMap.get(id);
+    if (blk) evalOrder.push(blk);
+    for (const nxt of adjAlg.get(id) ?? []) {
+      const nextDeg = (inDegree.get(nxt) ?? 0) - 1;
+      inDegree.set(nxt, nextDeg);
+      if (nextDeg === 0) topoQueue.push(nxt);
+    }
+  }
+  for (const b of nonSourceBlocks) {
+    if (!placed.has(b.id)) evalOrder.push(b);
+  }
+
+  const nodeOutputs = new Map<string, number>();
+  const nodeInputs = new Map<string, number>();
+  for (const b of blocks) {
+    nodeOutputs.set(b.id, 0);
+    nodeInputs.set(b.id, 0);
+  }
 
   const stepData: StepPoint[] = [];
   const nodeSignals: Record<string, number[]> = {};
   for (const b of blocks) nodeSignals[b.id] = [];
 
   const sampleStride = Math.max(1, Math.floor(steps / 250));
+  const distEnabled = Boolean(disturbance?.enabled);
+  const distAmp = disturbance?.amplitude ?? -0.5;
+  const distTime = disturbance?.time ?? 1.5;
 
   for (let k = 0; k <= steps; k++) {
     const t = k * actualDt;
-    const r = evalSourceSignal(sourceBlock, t);
 
-    // Evaluate feedback output from current states
-    // Estimate current plant output y from last dynamic forward block
-    let lastY = 0;
-    for (let i = fwdRuntimes.length - 1; i >= 0; i--) {
-      const rt = fwdRuntimes[i];
-      if (rt.mode === 'lti' && rt.ss) {
-        lastY = evalCanonicalOutput(rt.ss, rt.prevInput);
-        break;
-      }
-      if (rt.mode !== 'passthrough') {
-        lastY = rt.lastOutput;
-        break;
+    // Step 5a: Evaluate all source blocks
+    let r = 1.0;
+    for (const b of blocks) {
+      if (SOURCE_KINDS.has(b.kind)) {
+        const val = evalSourceSignal(b, t);
+        nodeOutputs.set(b.id, val);
+        if (b.id === sourceBlock?.id) r = val;
       }
     }
 
-    let fbSignal = lastY;
-    for (const rt of fbRuntimes) {
-      fbSignal = evalBlockOutput(rt, fbSignal, r, t, actualDt);
-    }
-
-    const e = hasFeedbackLoop ? r + feedbackSign * fbSignal : r;
-
-    // Evaluate forward chain signal-by-signal
-    let sig = e;
-    let ctrlSignal = e;
-    const fwdInputs: number[] = [];
-    const fwdOutputs: number[] = [];
-
-    for (let i = 0; i < fwdRuntimes.length; i++) {
-      const rt = fwdRuntimes[i];
-      fwdInputs.push(sig);
-      const out = evalBlockOutput(rt, sig, r, t, actualDt);
-      fwdOutputs.push(out);
-      if (
-        rt.mode === 'pid' ||
-        rt.mode === 'digital_pid' ||
-        rt.mode === 'smith_predictor' ||
-        rt.mode === 'sliding_mode' ||
-        rt.mode === 'bang_bang' ||
-        rt.block.kind === 'lead_lag'
-      ) {
-        ctrlSignal = out;
+    // Step 5b: Seed strictly proper state-only blocks from current ODE state
+    for (const b of evalOrder) {
+      const rt = runtimes.get(b.id)!;
+      if (isStrictlyProperBlock(rt)) {
+        const out = evalBlockOutput(rt, nodeInputs.get(b.id) ?? 0, r, t, actualDt);
+        nodeOutputs.set(b.id, Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0);
       }
-      sig = Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0;
     }
 
-    const y = fwdRuntimes.length > 0 ? sig : r;
+    // Step 5c: Propagate algebraic network (2 passes resolves multi-junction & inner-loop feedthrough cleanly)
+    const numPasses = isMultiLoop ? 3 : 2;
+    for (let pass = 0; pass < numPasses; pass++) {
+      for (const b of evalOrder) {
+        const incoming = inWires.get(b.id) ?? [];
+        let sumIn = 0;
+        for (const w of incoming) {
+          const sig = nodeOutputs.get(w.fromBlockId) ?? 0;
+          sumIn += getWireSign(b, w) * sig;
+        }
+
+        // Inject external step load disturbance right before primary plant block when enabled
+        if (distEnabled && plantBlock && b.id === plantBlock.id && t >= distTime) {
+          sumIn += distAmp;
+        }
+
+        nodeInputs.set(b.id, sumIn);
+        const rt = runtimes.get(b.id)!;
+
+        if (b.kind === 'summing_point') {
+          nodeOutputs.set(b.id, sumIn);
+        } else if (!isStrictlyProperBlock(rt)) {
+          const out = evalBlockOutput(rt, sumIn, r, t, actualDt);
+          nodeOutputs.set(b.id, Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0);
+        }
+      }
+    }
+
+    // Step 5d: Evaluate sinks & extract key scope/error/control signals
+    for (const b of blocks) {
+      if (!SINK_KINDS.has(b.kind)) continue;
+      const incoming = inWires.get(b.id) ?? [];
+      let sumIn = 0;
+      for (const w of incoming) {
+        sumIn += nodeOutputs.get(w.fromBlockId) ?? 0;
+      }
+      nodeInputs.set(b.id, sumIn);
+      nodeOutputs.set(b.id, sumIn);
+    }
+
+    const y = outputBlock ? (nodeOutputs.get(outputBlock.id) ?? r) : r;
+    const e = sumBlock ? (nodeOutputs.get(sumBlock.id) ?? r - y) : r - y;
+    const ctrlSignal = pidBlock ? (nodeOutputs.get(pidBlock.id) ?? e) : e;
 
     if (k % sampleStride === 0 || k === steps) {
       stepData.push({
@@ -846,30 +1308,19 @@ export function analyzeDiagramGraph(
         u: Number.isFinite(ctrlSignal) ? Math.max(-200, Math.min(200, ctrlSignal)) : 0,
         e: Number.isFinite(e) ? e : 0,
       });
-      if (sourceBlock) nodeSignals[sourceBlock.id]?.push(r);
-      if (sumBlock) nodeSignals[sumBlock.id]?.push(e);
-      for (let i = 0; i < fwdRuntimes.length; i++) {
-        nodeSignals[fwdRuntimes[i].block.id]?.push(fwdOutputs[i]);
+      for (const b of blocks) {
+        nodeSignals[b.id]?.push(nodeOutputs.get(b.id) ?? 0);
       }
-      for (const rt of fbRuntimes) {
-        nodeSignals[rt.block.id]?.push(fbSignal);
-      }
-      if (scopeBlock) nodeSignals[scopeBlock.id]?.push(y);
     }
 
-    // Advance all block ODE states to t + actualDt
+    // Step 5e: Advance all dynamic ODE / discrete states to t + actualDt
     if (k < steps) {
-      for (let i = 0; i < fwdRuntimes.length; i++) {
-        const rt = fwdRuntimes[i];
-        rt.prevInput = fwdInputs[i];
-        advanceBlockRuntime(rt, fwdInputs[i], fwdOutputs[i], r, t, actualDt, solver);
-      }
-      let fbIn = y;
-      for (const rt of fbRuntimes) {
-        const fbOut = evalBlockOutput(rt, fbIn, r, t, actualDt);
-        rt.prevInput = fbIn;
-        advanceBlockRuntime(rt, fbIn, fbOut, r, t, actualDt, solver);
-        fbIn = fbOut;
+      for (const b of nonSourceBlocks) {
+        const rt = runtimes.get(b.id)!;
+        const inVal = nodeInputs.get(b.id) ?? 0;
+        const outVal = nodeOutputs.get(b.id) ?? 0;
+        rt.prevInput = inVal;
+        advanceBlockRuntime(rt, inVal, outVal, r, t, actualDt, solver);
       }
     }
   }
@@ -921,7 +1372,11 @@ export function analyzeDiagramGraph(
   const steadyStateError = Math.abs(targetRef - finalY);
 
   // 7. Frequency Response & Poles
-  const freqRes = computeFrequencyResponse(openLoopNum, openLoopDen);
+  const freqRes =
+    isMultiLoop && sumBlock
+      ? computeMultiLoopFrequencyResponse(blocks, wires, sumBlock, sourceBlock?.id)
+      : computeFrequencyResponse(openLoopNum, openLoopDen);
+
   const closedLoopPoles = findPolyRoots(closedLoopDen);
   const closedLoopZeros = findPolyRoots(closedLoopNum);
   const isStable = closedLoopPoles.every((p) => p.re < -1e-5);
@@ -981,6 +1436,9 @@ export function analyzeDiagramGraph(
       forwardBlockIds: forwardActive.map((b) => b.id),
       feedbackBlockIds: feedbackBlocks.map((b) => b.id),
       hasFeedbackLoop,
+      isMultiLoop,
+      hasFeedforward,
+      loopCount: Math.max(hasFeedbackLoop ? 1 : 0, loopCount),
       feedbackSign,
       hasNonlinearity: nonlinearBlocks.length > 0,
       nonlinearBlocks,
@@ -1002,13 +1460,240 @@ export function analyzeDiagramGraph(
 }
 
 /**
- * Graph-aware Auto-Tuner: optimizes PID gains against the actual active block diagram
+ * Perturb plant parameters by deltaGain & deltaDamp (fractional perturbation around 1.0)
+ * for genuine ±20% Robustness Monte Carlo Sweep.
  */
-export function autoTuneDiagram(
+function perturbPlantBlock(block: DiagramBlock, gainScale: number, dynScale: number): DiagramBlock {
+  const p = { ...block.params };
+  switch (block.kind) {
+    case 'plant_tf':
+    case 'transfer_function':
+      p.num = (p.num ?? [1]).map((v) => v * gainScale);
+      if ((p.den ?? []).length >= 2) {
+        const den = [...(p.den ?? [1, 2, 4])];
+        den[1] = den[1] * dynScale;
+        p.den = den;
+      }
+      break;
+    case 'first_order':
+    case 'first_order_delay':
+      p.gain = (p.gain ?? 1.0) * gainScale;
+      p.tau = Math.max(0.02, (p.tau ?? 0.45) * dynScale);
+      break;
+    case 'second_order':
+      p.gain = (p.gain ?? 1.0) * gainScale;
+      p.zeta = Math.max(0.05, (p.zeta ?? 0.5) * dynScale);
+      break;
+    case 'dc_motor':
+      p.motorR = Math.max(0.1, (p.motorR ?? 1.0) * (2 - gainScale));
+      p.motorJ = Math.max(0.002, (p.motorJ ?? 0.02) * dynScale);
+      break;
+    case 'mass_spring_damper':
+      p.mass = Math.max(0.1, (p.mass ?? 1.0) * dynScale);
+      p.dampingC = Math.max(0.1, (p.dampingC ?? 1.4) * gainScale);
+      break;
+    case 'rlc_circuit':
+      p.motorR = Math.max(0.1, (p.motorR ?? 2.0) * dynScale);
+      p.capC = Math.max(0.01, (p.capC ?? 0.25) * gainScale);
+      break;
+    case 'double_integrator':
+      p.gain = (p.gain ?? 1.0) * gainScale;
+      break;
+    case 'state_space':
+      if (p.ssC) p.ssC = [p.ssC[0] * gainScale, p.ssC[1] * gainScale];
+      break;
+    default:
+      break;
+  }
+  return { ...block, params: p };
+}
+
+/**
+ * Run deterministic 13-corner Monte Carlo ±20% Plant Uncertainty Robustness Sweep
+ */
+export function runRobustnessSweep(
   blocks: DiagramBlock[],
   wires: DiagramWire[],
-  solver: SolverMethod
-): { kp: number; ki: number; kd: number; metrics: StabilityAnalysis } {
+  simTime: number,
+  solver: SolverMethod,
+  disturbance?: DisturbanceConfig
+): RobustnessSweepResult {
+  const perturbations: [number, number][] = [
+    [0.8, 0.8],
+    [0.8, 1.0],
+    [0.8, 1.2],
+    [0.9, 0.9],
+    [0.9, 1.1],
+    [1.0, 0.8],
+    [1.0, 1.2],
+    [1.1, 0.9],
+    [1.1, 1.1],
+    [1.2, 0.8],
+    [1.2, 1.0],
+    [1.2, 1.2],
+    [1.0, 1.0],
+  ];
+
+  const runs: StabilityAnalysis[] = perturbations.map(([gs, ds]) => {
+    const pBlocks = blocks.map((b) => (PLANT_KINDS.has(b.kind) ? perturbPlantBlock(b, gs, ds) : b));
+    return analyzeDiagramGraph(pBlocks, wires, simTime, solver === 'RK45' ? 'RK4' : solver, disturbance);
+  });
+
+  const basePts = runs[0]?.stepData ?? [];
+  const envelope: RobustnessEnvelopePoint[] = basePts.map((pt, i) => {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const r of runs) {
+      const y = r.stepData[i]?.y ?? pt.y;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return { t: pt.t, minY, maxY };
+  });
+
+  let worstOvershootPct = 0;
+  let worstSettlingTime = 0;
+  let unstableCount = 0;
+  for (const r of runs) {
+    if (r.overshootPct > worstOvershootPct) worstOvershootPct = r.overshootPct;
+    if (r.settlingTime > worstSettlingTime) worstSettlingTime = r.settlingTime;
+    if (!r.isStable) unstableCount++;
+  }
+
+  return {
+    envelope,
+    worstOvershootPct,
+    worstSettlingTime,
+    unstableCount,
+    totalRuns: runs.length,
+  };
+}
+
+/**
+ * Estimate FOPDT (K, tau, L) reaction-curve parameters from the plant's open-loop unit step response
+ */
+function identifyPlantFopdt(plantBlock: DiagramBlock | undefined): {
+  kDc: number;
+  tau: number;
+  deadL: number;
+} {
+  if (!plantBlock) return { kDc: 0.25, tau: 0.65, deadL: 0.22 };
+  const tf = getBlockTransferFunction(plantBlock);
+  const ss = buildCanonicalSS(tf.num, tf.den);
+  const dt = 0.005;
+  const steps = 1000;
+  const ys: number[] = [];
+
+  for (let i = 0; i <= steps; i++) {
+    ys.push(evalCanonicalOutput(ss, 1.0));
+    stepCanonicalSS(ss, 1.0, dt, 'RK4');
+  }
+
+  const finalVal = ys[ys.length - 1];
+  const kDc = Math.abs(finalVal) > 1e-4 ? Math.abs(finalVal) : 1.0;
+
+  // Tangent at inflection point (max slope dy/dt)
+  let maxSlope = 1e-4;
+  let tInflect = 0.2;
+  let yInflect = 0;
+  for (let i = 1; i < ys.length; i++) {
+    const slope = (ys[i] - ys[i - 1]) / dt;
+    if (slope > maxSlope) {
+      maxSlope = slope;
+      tInflect = i * dt;
+      yInflect = ys[i];
+    }
+  }
+
+  // Tangent line intersections: y = 0 -> L, y = K -> L + tau
+  const tZero = Math.max(0.05, tInflect - yInflect / maxSlope);
+  const tFull = tInflect + (kDc - yInflect) / maxSlope;
+  const tau = Math.max(0.12, tFull - tZero);
+  const deadL = Math.max(0.06, Math.min(tau * 0.85, tZero));
+
+  return { kDc, tau, deadL };
+}
+
+/**
+ * Graph-aware Auto-Tuner & Classical Control Tuning Rules
+ * Supports: 'optimizer', 'ziegler_nichols' (Ultimate Gain Ku/Tu or Step Reaction), 'imc' (Lambda), 'cohen_coon'
+ */
+export function tuneWithRule(
+  blocks: DiagramBlock[],
+  wires: DiagramWire[],
+  solver: SolverMethod,
+  method: TuningMethod = 'optimizer'
+): { kp: number; ki: number; kd: number; method: TuningMethod; summary: string; metrics: StabilityAnalysis } {
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const round2 = (v: number) => Number(v.toFixed(2));
+
+  if (method === 'ziegler_nichols' || method === 'imc' || method === 'cohen_coon') {
+    const base = analyzeDiagramGraph(blocks, wires, 5.0, solver);
+    const plantBlk =
+      blocks.find((b) => b.id === base.compiled.plantBlockId) ??
+      blocks.find((b) => PLANT_KINDS.has(b.kind));
+    const { kDc, tau, deadL } = identifyPlantFopdt(plantBlk);
+
+    let kp = 4.5;
+    let ki = 2.1;
+    let kd = 0.8;
+    let summary = '';
+
+    if (method === 'ziegler_nichols') {
+      // Try closed-loop ultimate gain Ku & period Tu if phase crossover exists
+      if (Number.isFinite(base.phaseCrossoverFreq) && base.phaseCrossoverFreq > 0.05 && base.gainMarginDb < 35) {
+        const currKp = Math.max(0.2, base.compiled.effectiveKp);
+        const ku = currKp * Math.pow(10, base.gainMarginDb / 20);
+        const tu = (2 * Math.PI) / base.phaseCrossoverFreq;
+        kp = 0.6 * ku;
+        const ti = 0.5 * tu;
+        const td = 0.125 * tu;
+        ki = kp / Math.max(0.05, ti);
+        kd = kp * td;
+        summary = `Ziegler-Nichols Ultimate Cycle (Ku=${ku.toFixed(2)}, Tu=${tu.toFixed(2)}s)`;
+      } else {
+        // ZN Reaction Curve from FOPDT (K, tau, L)
+        kp = (1.2 * tau) / (kDc * deadL);
+        const ti = 2.0 * deadL;
+        const td = 0.5 * deadL;
+        ki = kp / ti;
+        kd = kp * td;
+        summary = `Ziegler-Nichols Reaction Curve (K=${kDc.toFixed(2)}, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
+      }
+    } else if (method === 'imc') {
+      // Skogestad / Internal Model Control (Lambda = max(0.35*tau, 1.0*L))
+      const lambda = Math.max(0.35 * tau, 1.0 * deadL);
+      kp = (tau + 0.5 * deadL) / (kDc * (lambda + 0.5 * deadL));
+      const ti = Math.min(tau + 0.5 * deadL, 4 * (lambda + deadL));
+      const td = (tau * deadL) / (2 * tau + deadL);
+      ki = kp / Math.max(0.08, ti);
+      kd = kp * td;
+      summary = `IMC / Lambda Tuning (λ=${lambda.toFixed(2)}s, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
+    } else {
+      // Cohen-Coon FOPDT PID
+      const r = deadL / tau;
+      kp = (1 / (kDc * r)) * (4 / 3 + r / 4);
+      const ti = deadL * ((32 + 6 * r) / (13 + 8 * r));
+      const td = deadL * (4 / (11 + 2 * r));
+      ki = kp / Math.max(0.08, ti);
+      kd = kp * td;
+      summary = `Cohen-Coon Tuning (R=L/τ=${r.toFixed(2)}, K=${kDc.toFixed(2)})`;
+    }
+
+    kp = round2(clamp(kp, 0.2, 20.0));
+    ki = round2(clamp(ki, 0.0, 20.0));
+    kd = round2(clamp(kd, 0.0, 8.0));
+
+    const tunedBlocks = blocks.map((b) =>
+      PID_TUNABLE_KINDS.has(b.kind)
+        ? { ...b, params: { ...b.params, kp, ki, kd } }
+        : b
+    );
+    const metrics = analyzeDiagramGraph(tunedBlocks, wires, 5.0, solver);
+    return { kp, ki, kd, method, summary, metrics };
+  }
+
+  // Default: Grid Auto-Tuner
   let best = { kp: 5.5, ki: 2.8, kd: 2.2 };
   let bestScore = Infinity;
 
@@ -1020,9 +1705,7 @@ export function autoTuneDiagram(
     for (const ki of kiGrid) {
       for (const kd of kdGrid) {
         const testBlocks = blocks.map((b) =>
-          ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid', 'smith_predictor'].includes(
-            b.kind
-          )
+          PID_TUNABLE_KINDS.has(b.kind)
             ? { ...b, params: { ...b.params, kp, ki, kd } }
             : b
         );
@@ -1040,12 +1723,23 @@ export function autoTuneDiagram(
   }
 
   const finalBlocks = blocks.map((b) =>
-    ['pid_controller', 'pi_controller', 'pd_controller', 'pid_2dof', 'digital_pid', 'smith_predictor'].includes(
-      b.kind
-    )
+    PID_TUNABLE_KINDS.has(b.kind)
       ? { ...b, params: { ...b.params, ...best } }
       : b
   );
-  const metrics = analyzeDiagramGraph(finalBlocks, wires, 2.5, solver);
-  return { ...best, metrics };
+  const metrics = analyzeDiagramGraph(finalBlocks, wires, 5.0, solver);
+  return {
+    ...best,
+    method: 'optimizer',
+    summary: 'Graph-Aware Optimal Grid Search (OS <5%, PM >55°)',
+    metrics,
+  };
+}
+
+export function autoTuneDiagram(
+  blocks: DiagramBlock[],
+  wires: DiagramWire[],
+  solver: SolverMethod
+) {
+  return tuneWithRule(blocks, wires, solver, 'optimizer');
 }

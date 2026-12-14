@@ -4,12 +4,16 @@ import {
   Dismiss16Regular,
   Delete16Regular,
   ArrowCounterclockwise16Regular,
+  Grid16Regular,
+  Flash16Regular,
+  ShieldCheckmark16Regular,
 } from '@fluentui/react-icons';
 import { formatPoly, getBlockTransferFunction, parsePolyInput } from '../engine/controlMath';
 import type {
   BlockCatalogItem,
   DiagramBlock,
   DiagramWire,
+  DisturbanceConfig,
   SolverMethod,
   StepPoint,
 } from '../types/control';
@@ -19,6 +23,7 @@ interface DiagramCanvasProps {
   wires: DiagramWire[];
   selectedBlockId: string | null;
   onSelectBlock: (id: string | null) => void;
+  onDragStartSnapshot?: () => void;
   onMoveBlock: (id: string, x: number, y: number) => void;
   onUpdateBlockParams: (id: string, params: DiagramBlock['params']) => void;
   onDeleteBlock: (id: string) => void;
@@ -39,6 +44,12 @@ interface DiagramCanvasProps {
   liveErrorVal: number;
   zoomPct: number;
   onChangeZoom: (z: number) => void;
+  snapToGrid: boolean;
+  onToggleSnapToGrid: () => void;
+  disturbance: DisturbanceConfig;
+  onChangeDisturbance: (d: DisturbanceConfig) => void;
+  robustnessEnabled: boolean;
+  onToggleRobustness: () => void;
 }
 
 const SOLVER_LABELS: Record<SolverMethod, string> = {
@@ -74,6 +85,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   wires,
   selectedBlockId,
   onSelectBlock,
+  onDragStartSnapshot,
   onMoveBlock,
   onUpdateBlockParams,
   onDeleteBlock,
@@ -94,9 +106,16 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   liveErrorVal,
   zoomPct,
   onChangeZoom,
+  snapToGrid,
+  onToggleSnapToGrid,
+  disturbance,
+  onChangeDisturbance,
+  robustnessEnabled,
+  onToggleRobustness,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [solverMenuOpen, setSolverMenuOpen] = useState(false);
+  const [distPopoverOpen, setDistPopoverOpen] = useState(false);
   const [editingSimTime, setEditingSimTime] = useState(false);
   const [simTimeDraft, setSimTimeDraft] = useState(simTime.toFixed(1));
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
@@ -167,8 +186,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     if (dragState) {
       const dx = (e.clientX - dragState.startMouseX) / scale;
       const dy = (e.clientY - dragState.startMouseY) / scale;
-      const nx = Math.max(12, Math.round((dragState.origX + dx) / 4) * 4);
-      const ny = Math.max(56, Math.round((dragState.origY + dy) / 4) * 4);
+      const gridStep = snapToGrid ? 16 : 4;
+      const nx = Math.max(12, Math.round((dragState.origX + dx) / gridStep) * gridStep);
+      const ny = Math.max(56, Math.round((dragState.origY + dy) / gridStep) * gridStep);
       onMoveBlock(dragState.blockId, nx, ny);
     } else if (wireDraft) {
       const pt = getCanvasCoords(e.clientX, e.clientY);
@@ -186,7 +206,10 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     const kind = e.dataTransfer.getData('application/controlstudio-block') as BlockCatalogItem['kind'];
     if (!kind) return;
     const pt = getCanvasCoords(e.clientX, e.clientY);
-    onDropCatalogBlock(kind, Math.max(20, Math.round(pt.x - 60)), Math.max(60, Math.round(pt.y - 32)));
+    const gridStep = snapToGrid ? 16 : 4;
+    const nx = Math.max(20, Math.round((pt.x - 60) / gridStep) * gridStep);
+    const ny = Math.max(60, Math.round((pt.y - 32) / gridStep) * gridStep);
+    onDropCatalogBlock(kind, nx, ny);
   };
 
   const handleSelectBlock = (block: DiagramBlock) => {
@@ -204,28 +227,40 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     const start = getPortPosition(fromBlock, 'out');
     const end = getPortPosition(toBlock, wire.toPort);
 
-    if (wire.id === 'w-plant-scope') {
-      const branchX = Math.max(start.x + 44, end.x - 40);
+    // Generalized forward takeoff -> Scope / Output
+    if (toBlock.kind === 'scope') {
+      const hasFeedbackTakeoff = wires.some(
+        (w) => w.fromBlockId === fromBlock.id && blocks.find((b) => b.id === w.toBlockId)?.kind === 'sensor'
+      );
+      const branchX = wire.branchPoint?.x ?? (hasFeedbackTakeoff ? start.x + 28 : (start.x + end.x) / 2);
       const path = `M ${start.x} ${start.y} L ${branchX} ${start.y} L ${branchX} ${end.y} L ${end.x} ${end.y}`;
       return {
         path,
         labelPos: { x: (start.x + branchX) / 2, y: start.y - 10 },
-        branchDot: { x: branchX, y: start.y },
+        branchDot: hasFeedbackTakeoff ? { x: branchX, y: start.y } : null,
       };
     }
 
-    if (wire.id === 'w-plant-sensor') {
-      const branchX = Math.max(start.x + 44, end.x - 40);
+    // Generalized takeoff down into reverse-facing Sensor block
+    if (toBlock.kind === 'sensor') {
+      const siblingScopeWire = wires.find(
+        (w) => w.fromBlockId === fromBlock.id && blocks.find((b) => b.id === w.toBlockId)?.kind !== 'sensor'
+      );
+      const branchX =
+        wire.branchPoint?.x ??
+        siblingScopeWire?.branchPoint?.x ??
+        start.x + 28;
       const sensorRight = { x: toBlock.x + toBlock.width, y: toBlock.y + toBlock.height / 2 };
-      const path = `M ${branchX} ${start.y} L ${branchX} ${sensorRight.y} L ${sensorRight.x} ${sensorRight.y}`;
+      const path = `M ${start.x} ${start.y} L ${branchX} ${start.y} L ${branchX} ${sensorRight.y} L ${sensorRight.x} ${sensorRight.y}`;
       return {
         path,
         labelPos: null,
-        branchDot: null,
+        branchDot: siblingScopeWire ? { x: branchX, y: start.y } : null,
       };
     }
 
-    if (wire.id === 'w-sensor-sum') {
+    // Generalized left-port exit from Sensor up into Summing Point minus port
+    if (fromBlock.kind === 'sensor' && wire.toPort === 'minus') {
       const sensorLeft = { x: fromBlock.x, y: fromBlock.y + fromBlock.height / 2 };
       const path = `M ${sensorLeft.x} ${sensorLeft.y} L ${end.x} ${sensorLeft.y} L ${end.x} ${end.y}`;
       return {
@@ -236,7 +271,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     }
 
     if (wire.toPort === 'minus') {
-      const midY = Math.max(start.y, end.y + 36);
+      const midY = Math.max(start.y, end.y + 32);
       const path = `M ${start.x} ${start.y} L ${start.x + 18} ${start.y} L ${start.x + 18} ${midY} L ${end.x} ${midY} L ${end.x} ${end.y}`;
       return {
         path,
@@ -296,143 +331,250 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         onSelectBlock(null);
         setSelectedWireId(null);
         setSolverMenuOpen(false);
+        setDistPopoverOpen(false);
       }}
       className="relative flex-1 dot-grid-canvas overflow-hidden select-none"
     >
-      {/* Floating Top-Center Simulation Control Pill */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="absolute top-3 left-1/2 -translate-x-1/2 z-20 h-[36px] px-3 bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-8 flex items-center gap-2.5 text-[12px] whitespace-nowrap"
-      >
-        <div className="relative flex items-center gap-1.5">
-          <span className="text-[#616161]">Solver:</span>
+      {/* Top Canvas Toolbar Row (non-overlapping responsive layout) */}
+      <div className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+        {/* Left: Disturbance & Robustness Controls */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="pointer-events-auto flex items-center gap-1 bg-white/95 border border-[#E0E0E0] rounded-[6px] px-1.5 py-1 text-[11px] fluent-elevation-4 shrink-0"
+        >
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setDistPopoverOpen((o) => !o)}
+              title="Inject step load disturbance d(t) at plant input"
+              className={`h-[24px] px-2 rounded-[4px] flex items-center gap-1 font-medium cursor-pointer transition-colors ${
+                disturbance.enabled
+                  ? 'bg-[#FFF4CE] text-[#8A5100] border border-[#E5B800]'
+                  : 'text-[#424242] hover:bg-[#F3F3F3]'
+              }`}
+            >
+              <Flash16Regular className="w-3.5 h-3.5" />
+              <span>d(t)</span>
+            </button>
+
+            {distPopoverOpen && (
+              <div className="absolute top-8 left-0 w-56 bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-8 p-2.5 z-40 text-[11.5px] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[#242424]">Load Disturbance d(t)</span>
+                  <input
+                    type="checkbox"
+                    checked={disturbance.enabled}
+                    onChange={(e) =>
+                      onChangeDisturbance({ ...disturbance, enabled: e.target.checked })
+                    }
+                    className="cursor-pointer"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#616161] mb-0.5">Step Amp</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={disturbance.amplitude}
+                      onChange={(e) =>
+                        onChangeDisturbance({
+                          ...disturbance,
+                          enabled: true,
+                          amplitude: Number(e.target.value) || 0,
+                        })
+                      }
+                      className="w-full h-[24px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#616161] mb-0.5">Inject t (s)</label>
+                    <input
+                      type="number"
+                      step="0.2"
+                      min="0"
+                      max={simTime}
+                      value={disturbance.time}
+                      onChange={(e) =>
+                        onChangeDisturbance({
+                          ...disturbance,
+                          enabled: true,
+                          time: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="w-full h-[24px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <span className="h-3.5 w-[1px] bg-[#E0E0E0]" />
+
           <button
             type="button"
-            onClick={() => setSolverMenuOpen((o) => !o)}
-            className="h-[24px] px-2 bg-white border border-[#D1D1D1] hover:bg-[#F5F5F5] rounded-[4px] text-[#242424] font-medium flex items-center gap-1.5 cursor-pointer"
+            onClick={onToggleRobustness}
+            title="Run Monte Carlo ±20% Plant Uncertainty Robustness Band"
+            className={`h-[24px] px-2 rounded-[4px] flex items-center gap-1 font-medium cursor-pointer transition-colors ${
+              robustnessEnabled
+                ? 'bg-[#EBF3FC] text-[#0078D4] border border-[#0078D4]'
+                : 'text-[#424242] hover:bg-[#F3F3F3]'
+            }`}
           >
-            <span>{SOLVER_LABELS[solver]}</span>
-            <ChevronDown12Regular className="w-3 h-3 text-[#616161]" />
+            <ShieldCheckmark16Regular className="w-3.5 h-3.5" />
+            <span>±20%</span>
           </button>
-          {solverMenuOpen && (
-            <div className="absolute top-7 left-10 w-40 bg-white border border-[#E0E0E0] rounded-[6px] fluent-elevation-8 py-1 z-40">
-              {(Object.keys(SOLVER_LABELS) as SolverMethod[]).map((method) => (
-                <button
-                  key={method}
-                  type="button"
-                  onClick={() => {
-                    onChangeSolver(method);
-                    setSolverMenuOpen(false);
-                  }}
-                  className={`w-full px-3 py-1.5 text-left text-[12px] hover:bg-[#F3F3F3] cursor-pointer ${
-                    solver === method ? 'font-semibold text-[#0078D4] bg-[#F5FAFF]' : 'text-[#242424]'
-                  }`}
-                >
-                  {SOLVER_LABELS[method]}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
-        <span className="h-4 w-[1px] bg-[#E0E0E0]" />
+        {/* Center: Simulation Control Pill */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="pointer-events-auto h-[34px] px-2.5 bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-8 flex items-center gap-2 text-[11.5px] whitespace-nowrap shrink-0"
+        >
+          <div className="relative flex items-center gap-1">
+            <span className="text-[#616161]">Solver:</span>
+            <button
+              type="button"
+              onClick={() => setSolverMenuOpen((o) => !o)}
+              className="h-[24px] px-2 bg-white border border-[#D1D1D1] hover:bg-[#F5F5F5] rounded-[4px] text-[#242424] font-medium flex items-center gap-1 cursor-pointer"
+            >
+              <span>{SOLVER_LABELS[solver]}</span>
+              <ChevronDown12Regular className="w-3 h-3 text-[#616161]" />
+            </button>
+            {solverMenuOpen && (
+              <div className="absolute top-7 left-10 w-40 bg-white border border-[#E0E0E0] rounded-[6px] fluent-elevation-8 py-1 z-40">
+                {(Object.keys(SOLVER_LABELS) as SolverMethod[]).map((method) => (
+                  <button
+                    key={method}
+                    type="button"
+                    onClick={() => {
+                      onChangeSolver(method);
+                      setSolverMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-1.5 text-left text-[12px] hover:bg-[#F3F3F3] cursor-pointer ${
+                      solver === method ? 'font-semibold text-[#0078D4] bg-[#F5FAFF]' : 'text-[#242424]'
+                    }`}
+                  >
+                    {SOLVER_LABELS[method]}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
-        <div className="flex items-center gap-1.5">
-          <span className="text-[#616161]">Sim Time:</span>
-          {editingSimTime ? (
-            <input
-              type="number"
-              step="0.5"
-              min="1"
-              max="20"
-              autoFocus
-              value={simTimeDraft}
-              onChange={(e) => setSimTimeDraft(e.target.value)}
-              onBlur={() => {
-                const v = Math.max(1, Math.min(20, Number(simTimeDraft) || 5));
-                onChangeSimTime(v);
-                setEditingSimTime(false);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
+          <span className="h-4 w-[1px] bg-[#E0E0E0]" />
+
+          <div className="flex items-center gap-1">
+            <span className="text-[#616161]">Sim Time:</span>
+            {editingSimTime ? (
+              <input
+                type="number"
+                step="0.5"
+                min="1"
+                max="20"
+                autoFocus
+                value={simTimeDraft}
+                onChange={(e) => setSimTimeDraft(e.target.value)}
+                onBlur={() => {
                   const v = Math.max(1, Math.min(20, Number(simTimeDraft) || 5));
                   onChangeSimTime(v);
                   setEditingSimTime(false);
-                }
-              }}
-              className="w-12 h-[22px] px-1 border border-[#0078D4] rounded-[4px] text-[12px] font-mono-code text-[#242424] focus:outline-none"
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const v = Math.max(1, Math.min(20, Number(simTimeDraft) || 5));
+                    onChangeSimTime(v);
+                    setEditingSimTime(false);
+                  }
+                }}
+                className="w-12 h-[22px] px-1 border border-[#0078D4] rounded-[4px] text-[12px] font-mono-code text-[#242424] focus:outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setSimTimeDraft(simTime.toFixed(1));
+                  setEditingSimTime(true);
+                }}
+                title="Click to edit simulation duration"
+                className="font-medium text-[#242424] hover:text-[#0078D4] cursor-pointer tabular-nums"
+              >
+                {simTime.toFixed(1)}s
+              </button>
+            )}
+          </div>
+
+          <span className="h-4 w-[1px] bg-[#E0E0E0]" />
+
+          <button
+            type="button"
+            onClick={onToggleHilConnection}
+            title="Click to pair physical WebSerial COM port or toggle STM32 HIL stream"
+            className={`h-[24px] px-2.5 rounded-full flex items-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+              hilConnected
+                ? 'bg-[#DFF6DD] text-[#107C10] hover:bg-[#D1F0CE]'
+                : 'bg-[#F3F3F3] text-[#616161] border border-[#D1D1D1] hover:bg-[#EAEAEA]'
+            }`}
+          >
+            <span
+              className={`w-[7px] h-[7px] rounded-full ${
+                hilConnected ? 'bg-[#107C10]' : 'bg-[#9E9E9E]'
+              }`}
             />
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setSimTimeDraft(simTime.toFixed(1));
-                setEditingSimTime(true);
-              }}
-              title="Click to edit simulation duration"
-              className="font-medium text-[#242424] hover:text-[#0078D4] cursor-pointer tabular-nums"
-            >
-              {simTime.toFixed(1)}s
-            </button>
-          )}
+            <span>
+              {hilConnected
+                ? `STM32 HIL: Connected (${baudRate} bps)`
+                : 'STM32 HIL: Offline (Click to Connect)'}
+            </span>
+          </button>
         </div>
 
-        <span className="h-4 w-[1px] bg-[#E0E0E0]" />
-
-        <button
-          type="button"
-          onClick={onToggleHilConnection}
-          title="Click to pair physical WebSerial COM port or toggle STM32 HIL stream"
-          className={`h-[24px] px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] font-medium transition-colors cursor-pointer ${
-            hilConnected
-              ? 'bg-[#DFF6DD] text-[#107C10] hover:bg-[#D1F0CE]'
-              : 'bg-[#F3F3F3] text-[#616161] border border-[#D1D1D1] hover:bg-[#EAEAEA]'
-          }`}
+        {/* Right: Snap-to-Grid, Zoom & Reset */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="pointer-events-auto flex items-center gap-0.5 bg-white/95 border border-[#E0E0E0] rounded-[6px] px-1.5 py-0.5 text-[11px] text-[#616161] fluent-elevation-4 shrink-0"
         >
-          <span
-            className={`w-[7px] h-[7px] rounded-full ${
-              hilConnected ? 'bg-[#107C10]' : 'bg-[#9E9E9E]'
+          <button
+            type="button"
+            onClick={onToggleSnapToGrid}
+            title={snapToGrid ? 'Snap-to-Grid (16px): ON' : 'Snap-to-Grid (16px): OFF'}
+            className={`p-1 rounded cursor-pointer transition-colors ${
+              snapToGrid
+                ? 'bg-[#EBF3FC] text-[#0078D4]'
+                : 'text-[#616161] hover:bg-[#F3F3F3] hover:text-[#242424]'
             }`}
-          />
-          <span>
-            {hilConnected
-              ? `WebSerial HIL: STM32 Connected (${baudRate} bps)`
-              : 'WebSerial HIL: Disconnected (Click to Connect)'}
-          </span>
-        </button>
-      </div>
-
-      {/* Canvas Zoom & Reset */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="absolute top-3 right-3 z-20 flex items-center gap-1 bg-white/90 border border-[#E0E0E0] rounded-[6px] px-1.5 py-0.5 text-[11px] text-[#616161] fluent-elevation-4"
-      >
-        <button
-          type="button"
-          onClick={() => onChangeZoom(Math.max(70, zoomPct - 10))}
-          className="px-1.5 py-0.5 hover:bg-[#F3F3F3] rounded cursor-pointer"
-          title="Zoom Out"
-        >
-          −
-        </button>
-        <span className="tabular-nums px-1">{Math.round(zoomPct)}%</span>
-        <button
-          type="button"
-          onClick={() => onChangeZoom(Math.min(140, zoomPct + 10))}
-          className="px-1.5 py-0.5 hover:bg-[#F3F3F3] rounded cursor-pointer"
-          title="Zoom In"
-        >
-          +
-        </button>
-        <span className="h-3 w-[1px] bg-[#E0E0E0] mx-0.5" />
-        <button
-          type="button"
-          onClick={onResetDiagram}
-          title="Reset to default closed-loop diagram"
-          className="p-1 hover:bg-[#F3F3F3] rounded text-[#616161] hover:text-[#242424] cursor-pointer"
-        >
-          <ArrowCounterclockwise16Regular className="w-3.5 h-3.5" />
-        </button>
+          >
+            <Grid16Regular className="w-3.5 h-3.5" />
+          </button>
+          <span className="h-3 w-[1px] bg-[#E0E0E0] mx-0.5" />
+          <button
+            type="button"
+            onClick={() => onChangeZoom(Math.max(70, zoomPct - 10))}
+            className="px-1.5 py-0.5 hover:bg-[#F3F3F3] rounded cursor-pointer"
+            title="Zoom Out"
+          >
+            −
+          </button>
+          <span className="tabular-nums px-1">{Math.round(zoomPct)}%</span>
+          <button
+            type="button"
+            onClick={() => onChangeZoom(Math.min(140, zoomPct + 10))}
+            className="px-1.5 py-0.5 hover:bg-[#F3F3F3] rounded cursor-pointer"
+            title="Zoom In"
+          >
+            +
+          </button>
+          <span className="h-3 w-[1px] bg-[#E0E0E0] mx-0.5" />
+          <button
+            type="button"
+            onClick={onResetDiagram}
+            title="Reset to default closed-loop diagram"
+            className="p-1 hover:bg-[#F3F3F3] rounded text-[#616161] hover:text-[#242424] cursor-pointer"
+          >
+            <ArrowCounterclockwise16Regular className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Scaled Diagram Viewport */}
@@ -557,7 +699,12 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         {/* Live Telemetry Pill on Feedback Return Leg */}
         {(() => {
           const sumBlk = blocks.find((b) => b.kind === 'summing_point');
-          const sensorBlk = blocks.find((b) => b.kind === 'sensor');
+          const sensorBlk = sumBlk
+            ? wires
+                .filter((w) => w.toBlockId === sumBlk.id)
+                .map((w) => blocks.find((b) => b.id === w.fromBlockId))
+                .find((b) => b?.kind === 'sensor') ?? blocks.find((b) => b.kind === 'sensor')
+            : blocks.find((b) => b.kind === 'sensor');
           if (!sumBlk || !sensorBlk) return null;
           const sumBottom = getPortPosition(sumBlk, 'minus');
           const sensorLeft = { x: sensorBlk.x, y: sensorBlk.y + sensorBlk.height / 2 };
@@ -586,6 +733,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 onMouseDown={(e) => {
                   e.stopPropagation();
                   handleSelectBlock(block);
+                  onDragStartSnapshot?.();
                   setDragState({
                     blockId: block.id,
                     startMouseX: e.clientX,
@@ -647,6 +795,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
               onMouseDown={(e) => {
                 e.stopPropagation();
                 handleSelectBlock(block);
+                onDragStartSnapshot?.();
                 setDragState({
                   blockId: block.id,
                   startMouseX: e.clientX,
@@ -1922,6 +2071,45 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 </div>
               )}
 
+              {selectedBlock.kind === 'pulse_generator' && (
+                <div>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">Duty Cycle (%)</label>
+                  <input
+                    type="number"
+                    step="5"
+                    min="5"
+                    max="95"
+                    value={Math.round((selectedBlock.params.dutyCycle ?? 0.5) * 100)}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        dutyCycle: Math.max(0.05, Math.min(0.95, (Number(e.target.value) || 50) / 100)),
+                      })
+                    }
+                    className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              )}
+
+              {selectedBlock.kind === 'chirp_signal' && (
+                <div>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">End Freq (Hz)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.2"
+                    value={selectedBlock.params.freqEnd ?? 4.0}
+                    onChange={(e) =>
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        freqEnd: Math.max(0.2, Number(e.target.value) || 4.0),
+                      })
+                    }
+                    className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+              )}
+
               {selectedBlock.kind === 'noise' && (
                 <div>
                   <label className="block text-[10px] text-[#616161] mb-0.5">Noise Std σ</label>
@@ -1940,6 +2128,29 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   />
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Hardware Target / HIL Channel Assignment */}
+          {(selectedBlock.kind === 'webserial_out' ||
+            selectedBlock.kind === 'webserial_in' ||
+            selectedBlock.kind === 'pwm_dac_out') && (
+            <div className="mt-1.5">
+              <label className="block text-[10.5px] text-[#616161] mb-0.5">STM32 HIL Channel #</label>
+              <input
+                type="number"
+                step="1"
+                min="0"
+                max="16"
+                value={selectedBlock.params.hilChannel ?? 1}
+                onChange={(e) =>
+                  onUpdateBlockParams(selectedBlock.id, {
+                    ...selectedBlock.params,
+                    hilChannel: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                  })
+                }
+                className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
+              />
             </div>
           )}
 
