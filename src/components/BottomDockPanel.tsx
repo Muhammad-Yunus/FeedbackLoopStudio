@@ -1,0 +1,459 @@
+import React, { useState } from 'react';
+import {
+  WindowConsole20Regular,
+  BranchFork16Regular,
+  PlugConnected16Regular,
+  DataLine16Regular,
+  Code16Regular,
+  Subtract16Regular,
+  ArrowMaximize16Regular,
+  Dismiss16Regular,
+  Copy16Regular,
+  Checkmark16Regular,
+  ArrowDownload16Regular,
+} from '@fluentui/react-icons';
+import {
+  formatPoly,
+  generateStm32CppCode,
+  generateVerilogCode,
+} from '../engine/controlMath';
+import type {
+  BottomTabId,
+  ConsoleLogEntry,
+  HilPacket,
+  StabilityAnalysis,
+} from '../types/control';
+
+interface BottomDockPanelProps {
+  activeTab: BottomTabId;
+  onSelectTab: (tab: BottomTabId) => void;
+  dockState: 'normal' | 'minimized' | 'maximized' | 'closed';
+  onChangeDockState: (state: 'normal' | 'minimized' | 'maximized' | 'closed') => void;
+  logs: ConsoleLogEntry[];
+  hilPackets: HilPacket[];
+  hilConnected: boolean;
+  onConnectWebSerial: () => void;
+  onDisconnectWebSerial: () => void;
+  analysis: StabilityAnalysis;
+  kp: number;
+  ki: number;
+  kd: number;
+  onDownloadCpp: () => void;
+  onDownloadVerilog: () => void;
+}
+
+const TABS: {
+  id: BottomTabId;
+  label: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'console', label: 'Solver & HIL Console', Icon: WindowConsole20Regular },
+  { id: 'symbolic', label: 'Symbolic Transfer Function', Icon: BranchFork16Regular },
+  { id: 'webserial', label: 'WebSerial Packet Monitor', Icon: PlugConnected16Regular },
+  { id: 'stability', label: 'Stability Metrics', Icon: DataLine16Regular },
+  { id: 'codegen', label: 'Generated C++ / Verilog', Icon: Code16Regular },
+];
+
+export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
+  activeTab,
+  onSelectTab,
+  dockState,
+  onChangeDockState,
+  logs,
+  hilPackets,
+  hilConnected,
+  onConnectWebSerial,
+  onDisconnectWebSerial,
+  analysis,
+  kp,
+  ki,
+  kd,
+  onDownloadCpp,
+  onDownloadVerilog,
+}) => {
+  const [codeLang, setCodeLang] = useState<'cpp' | 'verilog'>('cpp');
+  const [copied, setCopied] = useState(false);
+
+  if (dockState === 'closed') {
+    return (
+      <div className="h-[26px] bg-white border-t border-[#E0E0E0] px-3 flex items-center justify-between text-[11.5px] text-[#616161] shrink-0">
+        <span>IDE Output Dock closed</span>
+        <button
+          type="button"
+          onClick={() => onChangeDockState('normal')}
+          className="text-[#0078D4] hover:underline cursor-pointer font-medium"
+        >
+          Restore Console &amp; Analysis Dock
+        </button>
+      </div>
+    );
+  }
+
+  const heightClass =
+    dockState === 'minimized'
+      ? 'h-[34px]'
+      : dockState === 'maximized'
+      ? 'h-[360px]'
+      : 'h-[175px]';
+
+  const generatedCode =
+    codeLang === 'cpp'
+      ? generateStm32CppCode(kp, ki, kd, 0.001)
+      : generateVerilogCode(kp, ki, kd, 0.001);
+
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(generatedCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard write unavailable
+    }
+  };
+
+  return (
+    <section
+      aria-label="IDE Docking Panel"
+      className={`${heightClass} bg-white border-t border-[#E0E0E0] flex flex-col shrink-0 transition-[height] duration-150 z-20`}
+    >
+      {/* Tab Bar */}
+      <div className="h-[34px] border-b border-[#E5E5E5] px-2 flex items-center justify-between shrink-0 bg-white">
+        <div className="flex items-center h-full overflow-x-auto">
+          {TABS.map(({ id, label, Icon }) => {
+            const isActive = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  onSelectTab(id);
+                  if (dockState === 'minimized') onChangeDockState('normal');
+                }}
+                className={`relative h-full px-3 flex items-center gap-1.5 text-[12px] whitespace-nowrap cursor-pointer transition-colors ${
+                  isActive
+                    ? 'font-semibold text-[#242424]'
+                    : 'font-normal text-[#616161] hover:text-[#242424] hover:bg-[#F5F5F5]'
+                }`}
+              >
+                <Icon
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isActive ? 'text-[#242424]' : 'text-[#616161]'
+                  }`}
+                />
+                <span>{label}</span>
+                {isActive && (
+                  <span className="absolute bottom-0 left-2 right-2 h-[2px] bg-[#0078D4] rounded-t" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0 pl-2">
+          <button
+            type="button"
+            title={dockState === 'minimized' ? 'Restore' : 'Minimize'}
+            onClick={() =>
+              onChangeDockState(dockState === 'minimized' ? 'normal' : 'minimized')
+            }
+            className="w-6 h-6 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#F3F3F3] hover:text-[#242424] cursor-pointer"
+          >
+            <Subtract16Regular className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            title={dockState === 'maximized' ? 'Restore Size' : 'Maximize Panel'}
+            onClick={() =>
+              onChangeDockState(dockState === 'maximized' ? 'normal' : 'maximized')
+            }
+            className="w-6 h-6 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#F3F3F3] hover:text-[#242424] cursor-pointer"
+          >
+            <ArrowMaximize16Regular className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Close Panel"
+            onClick={() => onChangeDockState('closed')}
+            className="w-6 h-6 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#F3F3F3] hover:text-[#242424] cursor-pointer"
+          >
+            <Dismiss16Regular className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Tab Body */}
+      {dockState !== 'minimized' && (
+        <div className="flex-1 overflow-auto bg-white px-3.5 py-2">
+          {activeTab === 'console' && (
+            <div className="font-mono-code text-[11.5px] leading-[1.58] text-[#242424] space-y-0.5 select-text">
+              {logs.map((entry) => (
+                <div key={entry.id} className="whitespace-pre-wrap">
+                  <span className="text-[#616161]">[{entry.timestamp}]</span>{' '}
+                  <span
+                    className={
+                      entry.level === 'HIL RX'
+                        ? 'text-[#0078D4] font-medium'
+                        : entry.level === 'AI'
+                        ? 'text-[#008272] font-medium'
+                        : entry.level === 'WARN'
+                        ? 'text-[#C42B1C] font-medium'
+                        : 'text-[#242424] font-medium'
+                    }
+                  >
+                    {entry.level}
+                  </span>
+                  {entry.level === 'HIL RX' ? ' ' : ': '}
+                  <span>{entry.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {activeTab === 'symbolic' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px] select-text">
+              <div className="border border-[#E0E0E0] rounded-[6px] p-2.5 bg-[#FAFAFA] space-y-1.5">
+                <div className="font-semibold text-[#242424]">
+                  Compiled Graph Algebra ({analysis.compiled.hasFeedbackLoop ? 'Closed-Loop' : 'Open-Loop'})
+                </div>
+                <div className="font-mono-code text-[11.5px] text-[#242424] space-y-1">
+                  <div>
+                    <span className="text-[#616161]">Forward Path ({analysis.compiled.forwardBlockIds.join(' → ') || 'none'}): </span>
+                    <span className="text-[#0078D4] font-medium">
+                      ({formatPoly(analysis.forwardNum)}) / ({formatPoly(analysis.forwardDen)})
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#616161]">Feedback H(s) ({analysis.compiled.feedbackBlockIds.join(' → ') || 'unity'}): </span>
+                    <span>
+                      ({formatPoly(analysis.feedbackNum)}) / ({formatPoly(analysis.feedbackDen)})
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#616161]">Open-Loop L(s) = </span>
+                    <span>
+                      ({formatPoly(analysis.openLoopNum)}) / ({formatPoly(analysis.openLoopDen)})
+                    </span>
+                  </div>
+                  <div className="pt-1 border-t border-[#E5E5E5]">
+                    <span className="text-[#616161]">Closed-Loop T(s) = </span>
+                    <span className="font-semibold text-[#242424]">
+                      ({formatPoly(analysis.closedLoopNum)}) / ({formatPoly(analysis.closedLoopDen)})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="border border-[#E0E0E0] rounded-[6px] p-2.5 bg-[#FAFAFA] space-y-1.5">
+                <div className="font-semibold text-[#242424]">
+                  Tustin Bilinear C(z) &amp; Closed-Loop Roots
+                </div>
+                <div className="font-mono-code text-[11.5px] text-[#242424] space-y-1">
+                  <div>
+                    <span className="text-[#616161]">C(z) Num = </span>
+                    <span>[{analysis.discreteNum.map((v) => v.toFixed(3)).join(', ')}]</span>
+                  </div>
+                  <div>
+                    <span className="text-[#616161]">C(z) Den = </span>
+                    <span>[{analysis.discreteDen.map((v) => v.toFixed(3)).join(', ')}]</span>
+                  </div>
+                  {analysis.compiled.hasNonlinearity && (
+                    <div className="text-[#B45309]">
+                      Nonlinear Time-Domain Blocks: {analysis.compiled.nonlinearBlocks.join(', ')}
+                    </div>
+                  )}
+                  <div className="pt-1 border-t border-[#E5E5E5]">
+                    <span className="text-[#616161]">Poles: </span>
+                    <span>
+                      {analysis.closedLoopPoles
+                        .map(
+                          (p) =>
+                            `${p.re.toFixed(2)}${
+                              Math.abs(p.im) > 1e-3
+                                ? `${p.im >= 0 ? '+' : ''}${p.im.toFixed(2)}j`
+                                : ''
+                            }`
+                        )
+                        .join(', ')}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'webserial' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <div className="flex items-center gap-2 text-[#616161]">
+                  <span>
+                    Stream:{' '}
+                    <strong className="text-[#242424]">
+                      {hilConnected ? 'STM32F405 USB-CDC (1000 Hz)' : 'Disconnected'}
+                    </strong>
+                  </span>
+                  <span>|</span>
+                  <span>Frames Buffered: {hilPackets.length}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={hilConnected ? onDisconnectWebSerial : onConnectWebSerial}
+                  className="h-[24px] px-2.5 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[11.5px] font-semibold text-[#242424] cursor-pointer"
+                >
+                  {hilConnected ? 'Pair Physical COM Port' : 'Reconnect HIL'}
+                </button>
+              </div>
+              <table className="w-full text-left border-collapse font-mono-code text-[11px] tabular-nums">
+                <thead>
+                  <tr className="border-b border-[#E5E5E5] text-[#616161]">
+                    <th className="py-1 pr-3 font-medium">Seq</th>
+                    <th className="py-1 pr-3 font-medium">Time (s)</th>
+                    <th className="py-1 pr-3 font-medium">Error e(t)</th>
+                    <th className="py-1 pr-3 font-medium">Control u(t)</th>
+                    <th className="py-1 pr-3 font-medium">Plant y(t)</th>
+                    <th className="py-1 pr-3 font-medium">PWM (%)</th>
+                    <th className="py-1 pr-3 font-medium">ADC (V)</th>
+                    <th className="py-1 font-medium">CRC16</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hilPackets.slice(0, 12).map((pkt) => (
+                    <tr key={pkt.id} className="border-b border-[#F3F3F3] hover:bg-[#FAFAFA]">
+                      <td className="py-0.5 pr-3 text-[#616161]">#{pkt.seq}</td>
+                      <td className="py-0.5 pr-3">{pkt.t.toFixed(3)}</td>
+                      <td className="py-0.5 pr-3">{pkt.error.toFixed(3)}</td>
+                      <td className="py-0.5 pr-3 text-[#0078D4]">{pkt.u.toFixed(2)}V</td>
+                      <td className="py-0.5 pr-3">{pkt.y.toFixed(3)}</td>
+                      <td className="py-0.5 pr-3">{pkt.pwmPct.toFixed(1)}%</td>
+                      <td className="py-0.5 pr-3">{pkt.adcVolts.toFixed(2)}V</td>
+                      <td className="py-0.5 text-[#107C10]">{pkt.crcHex}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {activeTab === 'stability' && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11.5px] tabular-nums">
+              {[
+                {
+                  label: 'Overshoot (%OS)',
+                  value: `${analysis.overshootPct.toFixed(2)}%`,
+                  note: analysis.overshootPct <= 5 ? 'Meets <5% target' : 'Exceeds 5% target',
+                },
+                {
+                  label: 'Settling Time (2%)',
+                  value: `${analysis.settlingTime.toFixed(2)} s`,
+                  note: `Peak @ ${analysis.peakTime.toFixed(2)} s`,
+                },
+                {
+                  label: 'Phase Margin',
+                  value: `${analysis.phaseMarginDeg >= 0 ? '+' : ''}${analysis.phaseMarginDeg.toFixed(1)}°`,
+                  note: `ωgc = ${analysis.gainCrossoverFreq.toFixed(2)} rad/s`,
+                },
+                {
+                  label: 'Gain Margin',
+                  value: `${analysis.gainMarginDb.toFixed(1)} dB`,
+                  note: analysis.isStable ? 'BIBO Stable' : 'Unstable',
+                },
+                {
+                  label: 'Rise Time (10–90%)',
+                  value: `${analysis.riseTime.toFixed(3)} s`,
+                  note: `Steady-State Err: ${analysis.steadyStateError.toFixed(4)}`,
+                },
+                {
+                  label: 'Damping Ratio (ζ)',
+                  value: analysis.dampingRatio.toFixed(3),
+                  note: `ωn = ${analysis.naturalFreq.toFixed(2)} rad/s`,
+                },
+                {
+                  label: 'Closed-Loop Order',
+                  value: `${Math.max(0, analysis.closedLoopDen.length - 1)} Order`,
+                  note: `${analysis.closedLoopZeros.length} zeros, ${analysis.closedLoopPoles.length} poles`,
+                },
+                {
+                  label: 'Nyquist Status',
+                  value: analysis.isStable ? 'No (-1,0) Encirclements' : 'Encircles (-1,0)',
+                  note: `Peak Value: ${analysis.peakValue.toFixed(3)}`,
+                },
+              ].map((m) => (
+                <div
+                  key={m.label}
+                  className="border border-[#E0E0E0] rounded-[6px] px-2.5 py-2 bg-[#FAFAFA]"
+                >
+                  <div className="text-[#616161] text-[10.5px]">{m.label}</div>
+                  <div className="font-mono-code font-semibold text-[#242424] text-[13px] mt-0.5">
+                    {m.value}
+                  </div>
+                  <div className="text-[10px] text-[#616161] mt-0.5">{m.note}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {activeTab === 'codegen' && (
+            <div className="flex flex-col h-full">
+              <div className="flex items-center justify-between mb-1.5 shrink-0">
+                <div className="flex items-center gap-1 bg-[#F3F3F3] p-0.5 rounded-[4px] border border-[#E0E0E0]">
+                  <button
+                    type="button"
+                    onClick={() => setCodeLang('cpp')}
+                    className={`px-2.5 py-0.5 rounded-[3px] text-[11px] font-semibold cursor-pointer ${
+                      codeLang === 'cpp'
+                        ? 'bg-white text-[#0078D4] shadow-xs'
+                        : 'text-[#616161] hover:text-[#242424]'
+                    }`}
+                  >
+                    STM32 HAL C++
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCodeLang('verilog')}
+                    className={`px-2.5 py-0.5 rounded-[3px] text-[11px] font-semibold cursor-pointer ${
+                      codeLang === 'verilog'
+                        ? 'bg-white text-[#0078D4] shadow-xs'
+                        : 'text-[#616161] hover:text-[#242424]'
+                    }`}
+                  >
+                    Fixed-Point Verilog RTL
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleCopyCode}
+                    className="h-[24px] px-2 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[11px] font-medium text-[#242424] flex items-center gap-1 cursor-pointer"
+                  >
+                    {copied ? (
+                      <>
+                        <Checkmark16Regular className="w-3.5 h-3.5 text-[#107C10]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy16Regular className="w-3.5 h-3.5 text-[#616161]" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={codeLang === 'cpp' ? onDownloadCpp : onDownloadVerilog}
+                    className="h-[24px] px-2.5 rounded-[4px] bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                    <span>{codeLang === 'cpp' ? 'Export .cpp' : 'Export .v'}</span>
+                  </button>
+                </div>
+              </div>
+              <pre className="flex-1 overflow-auto bg-[#FAFAFA] border border-[#E0E0E0] rounded-[6px] p-2.5 font-mono-code text-[11px] leading-[1.48] text-[#242424] select-text">
+                {generatedCode}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+};

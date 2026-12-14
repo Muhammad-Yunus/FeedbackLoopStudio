@@ -1,0 +1,273 @@
+export type BlockCategory =
+  | 'Sources'
+  | 'Continuous / Math'
+  | 'Controllers'
+  | 'Plant / Actuators'
+  | 'Sinks / HIL IO';
+
+export type BlockKind =
+  // Sources
+  | 'step_input'
+  | 'ramp_input'
+  | 'sine_wave'
+  | 'pulse_generator'
+  | 'chirp_signal'
+  | 'noise'
+  // Continuous / Math
+  | 'summing_point'
+  | 'gain'
+  | 'integrator'
+  | 'derivative'
+  | 'transfer_function'
+  | 'first_order'
+  | 'second_order'
+  | 'state_space'
+  | 'transport_delay'
+  | 'lowpass_filter'
+  | 'notch_filter'
+  // Controllers
+  | 'pid_controller'
+  | 'pi_controller'
+  | 'pd_controller'
+  | 'pid_2dof'
+  | 'lead_lag'
+  | 'lqr'
+  // Plant / Actuators
+  | 'plant_tf'
+  | 'dc_motor'
+  | 'mass_spring_damper'
+  | 'inverted_pendulum'
+  | 'saturation'
+  | 'rate_limiter'
+  | 'dead_zone'
+  | 'quantizer'
+  | 'zoh'
+  // Sinks / HIL IO
+  | 'scope'
+  | 'sensor'
+  | 'webserial_out'
+  | 'webserial_in'
+  | 'bode_probe';
+
+export interface BlockParams {
+  // Sources
+  stepAmplitude?: number;
+  stepTime?: number;
+  rampSlope?: number;
+  frequency?: number;
+  freqEnd?: number;
+  dcOffset?: number;
+  dutyCycle?: number;
+  noiseStd?: number;
+  noiseSeed?: number;
+
+  // Summing Point
+  signs?: '+-' | '++' | '--';
+
+  // Scalar / Filter / Continuous
+  gain?: number;
+  initialCondition?: number;
+  tau?: number; // time constant or transport delay (s)
+  wn?: number; // natural freq (rad/s)
+  zeta?: number; // damping ratio
+  cutoffFreq?: number; // rad/s
+  notchFreq?: number; // rad/s
+  qualityFactor?: number; // Q
+
+  // PID / Controllers
+  kp?: number;
+  ki?: number;
+  kd?: number;
+  filterN?: number; // derivative filter N (rad/s)
+  setpointWeightB?: number;
+  setpointWeightC?: number;
+  zero?: number;
+  pole?: number;
+  lqrQ?: number;
+  lqrR?: number;
+
+  // Transfer function / Plant / Sensor (descending powers of s)
+  num?: number[];
+  den?: number[];
+
+  // State-Space 2x2 matrices: xdot = Ax + Bu, y = Cx + Du
+  ssA?: [number, number, number, number];
+  ssB?: [number, number];
+  ssC?: [number, number];
+  ssD?: number;
+
+  // Physical Plants
+  // DC Motor
+  motorR?: number;
+  motorL?: number;
+  motorJ?: number;
+  motorB?: number;
+  motorKt?: number;
+  motorKe?: number;
+  // Mass-Spring-Damper
+  mass?: number;
+  dampingC?: number;
+  stiffnessK?: number;
+  // Inverted Pendulum (linearized cart-pole)
+  cartMass?: number;
+  poleMass?: number;
+  poleLength?: number;
+
+  // Nonlinear / Discrete Actuators
+  satMin?: number;
+  satMax?: number;
+  slewRate?: number;
+  deadband?: number;
+  quantStep?: number;
+  sampleTime?: number;
+
+  // HIL IO
+  hilChannel?: number;
+  mathLabel?: string;
+}
+
+export interface DiagramBlock {
+  id: string;
+  kind: BlockKind;
+  title: string;
+  subtitle?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  hasInPort: boolean;
+  hasOutPort: boolean;
+  hasMinusPort?: boolean;
+  params: BlockParams;
+}
+
+export interface DiagramWire {
+  id: string;
+  fromBlockId: string;
+  fromPort: 'out';
+  toBlockId: string;
+  toPort: 'in' | 'minus';
+  label?: string;
+  takeoffFromWireId?: string;
+  branchPoint?: { x: number; y: number };
+}
+
+export interface BlockCatalogItem {
+  kind: BlockKind;
+  category: BlockCategory;
+  label: string;
+  defaultTitle: string;
+  defaultParams: BlockParams;
+}
+
+export type SolverMethod = 'RK45' | 'RK4' | 'Tustin' | 'Euler';
+
+export interface StepPoint {
+  t: number;
+  y: number;
+  r: number;
+  u: number;
+  e: number;
+}
+
+export interface BodePoint {
+  omega: number;
+  magDb: number;
+  phaseDeg: number;
+  re: number;
+  im: number;
+}
+
+export interface ComplexNumber {
+  re: number;
+  im: number;
+}
+
+export interface CompiledLoopSummary {
+  forwardBlockIds: string[];
+  feedbackBlockIds: string[];
+  hasFeedbackLoop: boolean;
+  feedbackSign: -1 | 1;
+  hasNonlinearity: boolean;
+  nonlinearBlocks: string[];
+  controllerBlockId: string | null;
+  plantBlockId: string | null;
+  sensorBlockId: string | null;
+  sourceBlockId: string | null;
+  scopeBlockId: string | null;
+  effectiveKp: number;
+  effectiveKi: number;
+  effectiveKd: number;
+  effectivePlantNum: number[];
+  effectivePlantDen: number[];
+  effectiveSensorGain: number;
+  solveTimeMs: number;
+  stepCount: number;
+}
+
+export interface StabilityAnalysis {
+  openLoopNum: number[];
+  openLoopDen: number[];
+  closedLoopNum: number[];
+  closedLoopDen: number[];
+  forwardNum: number[];
+  forwardDen: number[];
+  feedbackNum: number[];
+  feedbackDen: number[];
+  discreteNum: number[];
+  discreteDen: number[];
+  overshootPct: number;
+  peakTime: number;
+  peakValue: number;
+  riseTime: number;
+  settlingTime: number;
+  steadyStateError: number;
+  gainMarginDb: number;
+  phaseMarginDeg: number;
+  gainCrossoverFreq: number;
+  phaseCrossoverFreq: number;
+  dampingRatio: number;
+  naturalFreq: number;
+  closedLoopPoles: ComplexNumber[];
+  closedLoopZeros: ComplexNumber[];
+  isStable: boolean;
+  stepData: StepPoint[];
+  bodeData: BodePoint[];
+  nodeSignals: Record<string, number[]>;
+  compiled: CompiledLoopSummary;
+}
+
+export interface ConsoleLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'INFO' | 'HIL RX' | 'WARN' | 'AI';
+  message: string;
+}
+
+export interface HilPacket {
+  id: string;
+  timestamp: string;
+  seq: number;
+  t: number;
+  error: number;
+  u: number;
+  y: number;
+  pwmPct: number;
+  adcVolts: number;
+  jitterUs: number;
+  crcHex: string;
+}
+
+export type BottomTabId =
+  | 'console'
+  | 'symbolic'
+  | 'webserial'
+  | 'stability'
+  | 'codegen';
+
+export type ActivityTabId =
+  | 'explorer'
+  | 'canvas'
+  | 'library'
+  | 'plots'
+  | 'hil';

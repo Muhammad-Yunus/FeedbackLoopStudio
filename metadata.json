@@ -1,0 +1,6 @@
+{
+  "name": "ControlStudio Web",
+  "description": "Browser-native Control System & Hardware-in-the-Loop (HIL) Simulation IDE in Microsoft Fluent UI 2",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
