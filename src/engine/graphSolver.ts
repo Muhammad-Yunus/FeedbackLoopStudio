@@ -89,10 +89,16 @@ function evalCanonicalOutput(ss: CanonicalStateSpace, u: number): number {
   return y;
 }
 
-function stepCanonicalSS(ss: CanonicalStateSpace, u: number, dt: number, solver: SolverMethod) {
+function stepCanonicalSS(
+  ss: CanonicalStateSpace,
+  uPrev: number,
+  uCurr: number,
+  dt: number,
+  solver: SolverMethod
+) {
   if (ss.order === 0) return;
 
-  const deriv = (x: number[]): number[] => {
+  const deriv = (x: number[], u: number): number[] => {
     const dx = new Array(ss.order).fill(0);
     for (let i = 0; i < ss.order - 1; i++) {
       dx[i] = x[i + 1];
@@ -106,23 +112,67 @@ function stepCanonicalSS(ss: CanonicalStateSpace, u: number, dt: number, solver:
   };
 
   if (solver === 'Euler') {
-    const dx = deriv(ss.state);
+    const dx = deriv(ss.state, uCurr);
     for (let i = 0; i < ss.order; i++) {
       ss.state[i] += dt * dx[i];
     }
     return;
   }
 
-  const sub = solver === 'RK45' ? 2 : 1;
+  if (solver === 'Tustin') {
+    // Exact O(n) companion-form Bilinear (Trapezoidal) solve:
+    // (I - (dt/2)A) x_{k+1} = (I + (dt/2)A) x_k + (dt/2)B (u_k + u_{k+1})
+    const n = ss.order;
+    const alpha = 0.5 * dt;
+    const c = new Array(n).fill(0);
+    for (let i = 0; i < n - 1; i++) {
+      c[i] = ss.state[i] + alpha * ss.state[i + 1];
+    }
+    const P = new Array(n).fill(0);
+    for (let i = n - 2; i >= 0; i--) {
+      P[i] = c[i] + alpha * P[i + 1];
+    }
+
+    let lhsCoeff = 1.0;
+    let sumTerm = 0.0;
+    let alphaPow = 1.0;
+    for (let i = n - 1; i >= 0; i--) {
+      const aCoeff = ss.aCoeffs[n - 1 - i];
+      lhsCoeff += alpha * aCoeff * alphaPow;
+      sumTerm += aCoeff * (ss.state[i] + P[i]);
+      alphaPow *= alpha;
+    }
+
+    const rhs = ss.state[n - 1] + alpha * (uPrev + uCurr) - alpha * sumTerm;
+    const xLast = Math.abs(lhsCoeff) > 1e-12 ? rhs / lhsCoeff : ss.state[n - 1];
+
+    const nextState = new Array(n).fill(0);
+    nextState[n - 1] = xLast;
+    for (let i = n - 2; i >= 0; i--) {
+      nextState[i] = c[i] + alpha * nextState[i + 1];
+    }
+    ss.state = nextState;
+    return;
+  }
+
+  // RK4 (single step) or RK45 (5x fine micro-substeps with linear input interpolation)
+  const sub = solver === 'RK45' ? 5 : 1;
   const h = dt / sub;
   for (let s = 0; s < sub; s++) {
-    const k1 = deriv(ss.state);
+    const f0 = s / sub;
+    const fMid = (s + 0.5) / sub;
+    const f1 = (s + 1) / sub;
+    const u0 = uPrev + (uCurr - uPrev) * f0;
+    const uMid = uPrev + (uCurr - uPrev) * fMid;
+    const u1 = uPrev + (uCurr - uPrev) * f1;
+
+    const k1 = deriv(ss.state, u0);
     const s2 = ss.state.map((v, i) => v + 0.5 * h * k1[i]);
-    const k2 = deriv(s2);
+    const k2 = deriv(s2, uMid);
     const s3 = ss.state.map((v, i) => v + 0.5 * h * k2[i]);
-    const k3 = deriv(s3);
+    const k3 = deriv(s3, uMid);
     const s4 = ss.state.map((v, i) => v + h * k3[i]);
-    const k4 = deriv(s4);
+    const k4 = deriv(s4, u1);
     for (let i = 0; i < ss.order; i++) {
       ss.state[i] += (h / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]);
     }
@@ -190,12 +240,12 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
       const k = block.params.gain ?? 1.0;
       const tau = Math.max(0.01, block.params.tau ?? 0.45);
       const td = Math.max(0, block.params.delayTau ?? 0.08);
-      const len = Math.max(1, Math.round(td / dt));
+      const len = td >= 0.5 * dt ? Math.max(1, Math.round(td / dt)) : 0;
       return {
         ...base,
         mode: 'smith_predictor',
         modelSs: buildCanonicalSS([k], [tau, 1]),
-        delayBuffer: new Array(len).fill(0),
+        delayBuffer: len > 0 ? new Array(len).fill(0) : [],
       };
     }
     case 'sliding_mode':
@@ -210,12 +260,12 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
       const k = block.params.gain ?? 1.5;
       const tau = Math.max(0.01, block.params.tau ?? 0.45);
       const td = Math.max(0, block.params.delayTau ?? 0.08);
-      const len = Math.max(1, Math.round(td / dt));
+      const len = td >= 0.5 * dt ? Math.max(1, Math.round(td / dt)) : 0;
       return {
         ...base,
         mode: 'fopdt',
         ss: buildCanonicalSS([k], [tau, 1]),
-        delayBuffer: new Array(len).fill(0),
+        delayBuffer: len > 0 ? new Array(len).fill(0) : [],
       };
     }
     case 'saturation':
@@ -240,11 +290,11 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
       return { ...base, mode: 'pwm_dac_out' };
     case 'transport_delay': {
       const tau = Math.max(0, block.params.tau ?? 0.05);
-      const len = Math.max(1, Math.round(tau / dt));
+      const len = tau >= 0.5 * dt ? Math.max(1, Math.round(tau / dt)) : 0;
       return {
         ...base,
         mode: 'delay',
-        delayBuffer: new Array(len).fill(0),
+        delayBuffer: len > 0 ? new Array(len).fill(0) : [],
       };
     }
     case 'scope':
@@ -273,14 +323,21 @@ function isStrictlyProperBlock(rt: BlockRuntime): boolean {
   return false;
 }
 
-function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: number, dt: number): number {
+function evalBlockOutput(
+  rt: BlockRuntime,
+  inputVal: number,
+  rRef: number,
+  t: number,
+  dt: number,
+  allow2DofRefWeight = false
+): number {
   const p = rt.block.params;
   switch (rt.mode) {
     case 'lti':
       return rt.ss ? evalCanonicalOutput(rt.ss, inputVal) : inputVal;
 
     case 'fopdt': {
-      const delayedIn = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
+      const delayedIn = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
       return rt.ss ? evalCanonicalOutput(rt.ss, delayedIn) : delayedIn;
     }
 
@@ -300,11 +357,11 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
         kd = p.kd ?? 0.75 * s;
       }
       const N = Math.max(10, p.filterN ?? 80);
-      const b = rt.block.kind === 'pid_2dof' ? p.setpointWeightB ?? 0.8 : 1.0;
-      const c = rt.block.kind === 'pid_2dof' ? p.setpointWeightC ?? 0.5 : 1.0;
-      const yMeas = rRef - inputVal;
-      const ep = b * rRef - yMeas;
-      const ed = c * rRef - yMeas;
+      const use2Dof = rt.block.kind === 'pid_2dof' && allow2DofRefWeight;
+      const b = use2Dof ? p.setpointWeightB ?? 0.8 : 1.0;
+      const c = use2Dof ? p.setpointWeightC ?? 0.5 : 1.0;
+      const ep = use2Dof ? b * rRef - (rRef - inputVal) : inputVal;
+      const ed = use2Dof ? c * rRef - (rRef - inputVal) : inputVal;
       const derivTerm = kd * N * (ed - rt.derivState);
       return kp * ep + ki * rt.integral + derivTerm;
     }
@@ -324,10 +381,15 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
     case 'smith_predictor': {
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
+      const kd = p.kd ?? 0.0;
       const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, rt.lastOutput) : 0;
-      const yDelayed = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
+      const yDelayed = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
       const ePred = inputVal - (yModel - yDelayed);
-      return kp * ePred + ki * rt.integral;
+      const deriv = (ePred - rt.prevInput) / Math.max(1e-4, dt);
+      const uRaw = kp * ePred + ki * rt.integral + kd * deriv;
+      const uMin = p.satMin ?? -25;
+      const uMax = p.satMax ?? 25;
+      return Math.max(uMin, Math.min(uMax, uRaw));
     }
 
     case 'sliding_mode': {
@@ -424,7 +486,7 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
     }
 
     case 'delay': {
-      if (rt.delayBuffer.length <= 1) return inputVal;
+      if (rt.delayBuffer.length === 0) return inputVal;
       return rt.delayBuffer[rt.delayWriteIdx];
     }
 
@@ -435,37 +497,39 @@ function evalBlockOutput(rt: BlockRuntime, inputVal: number, rRef: number, t: nu
 
 function advanceBlockRuntime(
   rt: BlockRuntime,
+  prevInputVal: number,
   inputVal: number,
   outputVal: number,
   rRef: number,
   t: number,
   dt: number,
-  solver: SolverMethod
+  solver: SolverMethod,
+  allow2DofRefWeight = false
 ) {
   const p = rt.block.params;
   switch (rt.mode) {
     case 'lti':
-      if (rt.ss) stepCanonicalSS(rt.ss, inputVal, dt, solver);
+      if (rt.ss) stepCanonicalSS(rt.ss, prevInputVal, inputVal, dt, solver);
       rt.lastOutput = outputVal;
       break;
 
     case 'fopdt': {
-      const delayedIn = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
+      const delayedCurr = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
       if (rt.delayBuffer.length > 0) {
         rt.delayBuffer[rt.delayWriteIdx] = inputVal;
         rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
       }
-      if (rt.ss) stepCanonicalSS(rt.ss, delayedIn, dt, solver);
+      if (rt.ss) stepCanonicalSS(rt.ss, delayedCurr, delayedCurr, dt, solver);
       rt.lastOutput = outputVal;
       break;
     }
 
     case 'pid': {
       const N = Math.max(10, p.filterN ?? 80);
-      const c = rt.block.kind === 'pid_2dof' ? p.setpointWeightC ?? 0.5 : 1.0;
-      const yMeas = rRef - inputVal;
-      const ed = c * rRef - yMeas;
-      rt.integral += 0.5 * (inputVal + rt.prevInput) * dt;
+      const use2Dof = rt.block.kind === 'pid_2dof' && allow2DofRefWeight;
+      const c = use2Dof ? p.setpointWeightC ?? 0.5 : 1.0;
+      const ed = use2Dof ? c * rRef - (rRef - inputVal) : inputVal;
+      rt.integral += 0.5 * (inputVal + prevInputVal) * dt;
       rt.derivState += (ed - rt.derivState) * (1 - Math.exp(-N * dt));
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
@@ -485,14 +549,23 @@ function advanceBlockRuntime(
 
     case 'smith_predictor': {
       const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, outputVal) : 0;
-      const yDelayed = rt.delayBuffer.length > 1 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
+      const yDelayed = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
       const ePred = inputVal - (yModel - yDelayed);
-      rt.integral += ePred * dt;
+      const uMin = p.satMin ?? -25;
+      const uMax = p.satMax ?? 25;
+      const kp = p.kp ?? 2.8;
+      const ki = p.ki ?? 2.0;
+      const nextInt = rt.integral + ePred * dt;
+      const unsat = kp * ePred + ki * nextInt;
+      if (!((unsat > uMax && ePred > 0) || (unsat < uMin && ePred < 0))) {
+        rt.integral = nextInt;
+      }
+      rt.prevInput = ePred;
       if (rt.delayBuffer.length > 0) {
         rt.delayBuffer[rt.delayWriteIdx] = yModel;
         rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
       }
-      if (rt.modelSs) stepCanonicalSS(rt.modelSs, outputVal, dt, solver);
+      if (rt.modelSs) stepCanonicalSS(rt.modelSs, rt.lastOutput, outputVal, dt, solver);
       rt.lastOutput = outputVal;
       break;
     }
@@ -731,7 +804,12 @@ function computeMultiLoopFrequencyResponse(
     samples.push({ omega, L: Lval });
   }
 
-  return extractBodeAndMargins(samples, 1);
+  // Infer origin poles from low-frequency phase angle of L(j*0.1):
+  // Phase near -90*k gives k origin poles cleanly across multi-loop graphs
+  const firstL = samples[0]?.L ?? { re: 1, im: 0 };
+  const rawPhase0 = (Math.atan2(firstL.im, firstL.re) * 180) / Math.PI;
+  const inferredOriginPoles = rawPhase0 > 10 ? 1 : rawPhase0 < -120 ? 2 : 0;
+  return extractBodeAndMargins(samples, inferredOriginPoles);
 }
 
 /**
@@ -1185,14 +1263,22 @@ export function analyzeDiagramGraph(
   }
 
   // 5. General Topological Signal-Flow Time-Domain Hybrid ODE Solver
-  const dt = solver === 'Tustin' ? 0.004 : solver === 'Euler' ? 0.002 : 0.005;
+  const dt = solver === 'Tustin' ? 0.001 : solver === 'RK4' ? 0.0005 : solver === 'Euler' ? 0.0005 : 0.001;
   const totalT = Math.max(2.5, simTime);
-  const steps = Math.min(2500, Math.round(totalT / dt));
+  const steps = Math.min(20000, Math.round(totalT / dt));
   const actualDt = totalT / steps;
 
   const runtimes = new Map<string, BlockRuntime>();
   for (const b of blocks) {
     runtimes.set(b.id, createBlockRuntime(b, actualDt));
+  }
+
+  // Track which controllers are directly fed by the outer summing point for valid 2-DOF weighting
+  const outerDirectBlockIds = new Set<string>();
+  if (sumBlock) {
+    for (const w of outWires.get(sumBlock.id) ?? []) {
+      outerDirectBlockIds.add(w.toBlockId);
+    }
   }
 
   // Order blocks for forward evaluation: Sources -> Strictly-Proper Dynamic/Plant -> Algebraic/Summing/Controllers -> Sinks
@@ -1271,14 +1357,21 @@ export function analyzeDiagramGraph(
     for (const b of evalOrder) {
       const rt = runtimes.get(b.id)!;
       if (isStrictlyProperBlock(rt)) {
-        const out = evalBlockOutput(rt, nodeInputs.get(b.id) ?? 0, r, t, actualDt);
+        const out = evalBlockOutput(
+          rt,
+          nodeInputs.get(b.id) ?? 0,
+          r,
+          t,
+          actualDt,
+          outerDirectBlockIds.has(b.id)
+        );
         nodeOutputs.set(b.id, Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0);
       }
     }
 
-    // Step 5c: Propagate algebraic network (2 passes resolves multi-junction & inner-loop feedthrough cleanly)
-    const numPasses = isMultiLoop ? 3 : 2;
-    for (let pass = 0; pass < numPasses; pass++) {
+    // Step 5c: Propagate algebraic network until Gauss-Seidel residual converges (up to 6 passes)
+    for (let pass = 0; pass < 6; pass++) {
+      let maxDelta = 0;
       for (const b of evalOrder) {
         const incoming = inWires.get(b.id) ?? [];
         let sumIn = 0;
@@ -1294,14 +1387,26 @@ export function analyzeDiagramGraph(
 
         nodeInputs.set(b.id, sumIn);
         const rt = runtimes.get(b.id)!;
+        const prevOut = nodeOutputs.get(b.id) ?? 0;
 
         if (b.kind === 'summing_point') {
           nodeOutputs.set(b.id, sumIn);
+          maxDelta = Math.max(maxDelta, Math.abs(sumIn - prevOut));
         } else if (!isStrictlyProperBlock(rt)) {
-          const out = evalBlockOutput(rt, sumIn, r, t, actualDt);
-          nodeOutputs.set(b.id, Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0);
+          const out = evalBlockOutput(
+            rt,
+            sumIn,
+            r,
+            t,
+            actualDt,
+            outerDirectBlockIds.has(b.id)
+          );
+          const bounded = Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0;
+          nodeOutputs.set(b.id, bounded);
+          maxDelta = Math.max(maxDelta, Math.abs(bounded - prevOut));
         }
       }
+      if (pass >= 1 && maxDelta < 1e-6) break;
     }
 
     // Step 5d: Evaluate sinks & extract key scope/error/control signals
@@ -1337,17 +1442,35 @@ export function analyzeDiagramGraph(
     if (k < steps) {
       for (const b of nonSourceBlocks) {
         const rt = runtimes.get(b.id)!;
+        const prevInVal = k === 0 ? (nodeInputs.get(b.id) ?? 0) : rt.prevInput;
         const inVal = nodeInputs.get(b.id) ?? 0;
         const outVal = nodeOutputs.get(b.id) ?? 0;
+        advanceBlockRuntime(
+          rt,
+          prevInVal,
+          inVal,
+          outVal,
+          r,
+          t,
+          actualDt,
+          solver,
+          outerDirectBlockIds.has(b.id)
+        );
         rt.prevInput = inVal;
-        advanceBlockRuntime(rt, inVal, outVal, r, t, actualDt, solver);
       }
     }
   }
 
   // 6. Time-Domain Step Metrics
-  const targetRef = sourceBlock?.params.stepAmplitude ?? 1.0;
-  const isStepLike = !sourceBlock || sourceBlock.kind === 'step_input';
+  const finalR = stepData[stepData.length - 1]?.r ?? 1.0;
+  const targetRef =
+    sourceBlock?.kind === 'constant_source'
+      ? (sourceBlock.params.dcOffset ?? 1.0)
+      : sourceBlock?.kind === 'step_input'
+        ? (sourceBlock.params.stepAmplitude ?? 1.0)
+        : finalR;
+  const isStepLike =
+    !sourceBlock || sourceBlock.kind === 'step_input' || sourceBlock.kind === 'constant_source';
   let peakValue = -Infinity;
   let peakTime = 0;
   for (const pt of stepData) {
@@ -1388,8 +1511,8 @@ export function analyzeDiagramGraph(
     if (i === 0) settlingTime = 0;
   }
 
-  const finalY = stepData[stepData.length - 1]?.y ?? targetRef;
-  const steadyStateError = Math.abs(targetRef - finalY);
+  const finalY = stepData[stepData.length - 1]?.y ?? finalR;
+  const steadyStateError = Math.abs(finalR - finalY);
 
   // 7. Frequency Response & Poles
   const freqRes =
@@ -1592,13 +1715,27 @@ export function runRobustnessSweep(
 /**
  * Estimate FOPDT (K, tau, L) reaction-curve parameters from the plant's open-loop unit step response
  */
-function identifyPlantFopdt(plantBlock: DiagramBlock | undefined): {
+export function identifyPlantFopdt(plantBlock: DiagramBlock | undefined): {
   kDc: number;
   tau: number;
   deadL: number;
+  isIntegratingOrUnstable: boolean;
 } {
-  if (!plantBlock) return { kDc: 0.25, tau: 0.65, deadL: 0.22 };
+  if (!plantBlock) return { kDc: 0.25, tau: 0.65, deadL: 0.22, isIntegratingOrUnstable: false };
   const tf = getBlockTransferFunction(plantBlock);
+  const poles = findPolyRoots(tf.den);
+  const hasOriginOrRhp = poles.some((p) => p.re >= -1e-4);
+  if (hasOriginOrRhp) {
+    // Integrating or open-loop unstable plant cannot yield steady-state step DC gain K
+    const tauEst = Math.max(0.15, Math.min(1.5, Math.abs(tf.den[1] ?? 1.0) * 0.25));
+    return {
+      kDc: Math.max(0.2, Math.abs(tf.num[tf.num.length - 1] ?? 1.0)),
+      tau: tauEst,
+      deadL: 0.12,
+      isIntegratingOrUnstable: true,
+    };
+  }
+
   const ss = buildCanonicalSS(tf.num, tf.den);
   const dt = 0.005;
   const steps = 1000;
@@ -1606,7 +1743,7 @@ function identifyPlantFopdt(plantBlock: DiagramBlock | undefined): {
 
   for (let i = 0; i <= steps; i++) {
     ys.push(evalCanonicalOutput(ss, 1.0));
-    stepCanonicalSS(ss, 1.0, dt, 'RK4');
+    stepCanonicalSS(ss, 1.0, 1.0, dt, 'RK4');
   }
 
   const finalVal = ys[ys.length - 1];
@@ -1625,18 +1762,17 @@ function identifyPlantFopdt(plantBlock: DiagramBlock | undefined): {
     }
   }
 
-  // Tangent line intersections: y = 0 -> L, y = K -> L + tau
   const tZero = Math.max(0.05, tInflect - yInflect / maxSlope);
   const tFull = tInflect + (kDc - yInflect) / maxSlope;
   const tau = Math.max(0.12, tFull - tZero);
   const deadL = Math.max(0.06, Math.min(tau * 0.85, tZero));
 
-  return { kDc, tau, deadL };
+  return { kDc, tau, deadL, isIntegratingOrUnstable: false };
 }
 
 /**
  * Graph-aware Auto-Tuner & Classical Control Tuning Rules
- * Supports: 'optimizer', 'ziegler_nichols' (Ultimate Gain Ku/Tu or Step Reaction), 'imc' (Lambda), 'cohen_coon'
+ * Supports: 'optimizer', 'ziegler_nichols' (Ultimate Gain Ku/Tu or Step Reaction), 'imc' (Lambda / SIMC), 'cohen_coon'
  */
 export function tuneWithRule(
   blocks: DiagramBlock[],
@@ -1646,13 +1782,25 @@ export function tuneWithRule(
 ): { kp: number; ki: number; kd: number; method: TuningMethod; summary: string; metrics: StabilityAnalysis } {
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   const round2 = (v: number) => Number(v.toFixed(2));
+  const baseForTarget = analyzeDiagramGraph(blocks, wires, 2.0, solver);
+  const targetCtrlId =
+    baseForTarget.compiled.controllerBlockId ??
+    blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
+
+  const applyControllerGains = (
+    srcBlocks: DiagramBlock[],
+    gains: { kp: number; ki: number; kd: number }
+  ) =>
+    srcBlocks.map((b) =>
+      b.id === targetCtrlId ? { ...b, params: { ...b.params, ...gains } } : b
+    );
 
   if (method === 'ziegler_nichols' || method === 'imc' || method === 'cohen_coon') {
     const base = analyzeDiagramGraph(blocks, wires, 5.0, solver);
     const plantBlk =
       blocks.find((b) => b.id === base.compiled.plantBlockId) ??
       blocks.find((b) => PLANT_KINDS.has(b.kind));
-    const { kDc, tau, deadL } = identifyPlantFopdt(plantBlk);
+    const { kDc, tau, deadL, isIntegratingOrUnstable } = identifyPlantFopdt(plantBlk);
 
     let kp = 4.5;
     let ki = 2.1;
@@ -1681,14 +1829,24 @@ export function tuneWithRule(
         summary = `Ziegler-Nichols Reaction Curve (K=${kDc.toFixed(2)}, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
       }
     } else if (method === 'imc') {
-      // Skogestad / Internal Model Control (Lambda = max(0.35*tau, 1.0*L))
-      const lambda = Math.max(0.35 * tau, 1.0 * deadL);
-      kp = (tau + 0.5 * deadL) / (kDc * (lambda + 0.5 * deadL));
-      const ti = Math.min(tau + 0.5 * deadL, 4 * (lambda + deadL));
-      const td = (tau * deadL) / (2 * tau + deadL);
-      ki = kp / Math.max(0.08, ti);
-      kd = kp * td;
-      summary = `IMC / Lambda Tuning (λ=${lambda.toFixed(2)}s, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
+      if (isIntegratingOrUnstable) {
+        // Skogestad SIMC integrating-process rule: light integral + derivative lead damping
+        const lambda = Math.max(0.35, 1.5 * deadL);
+        kp = 1.0 / (kDc * (lambda + deadL));
+        const ti = Math.max(1.2, 4.0 * (lambda + deadL));
+        ki = kp / ti;
+        kd = kp * Math.max(0.25, 0.5 * tau);
+        summary = `SIMC Integrating-Plant Tuning (λ=${lambda.toFixed(2)}s, τ=${tau.toFixed(2)}s)`;
+      } else {
+        // Skogestad / Internal Model Control (Lambda = max(0.35*tau, 1.0*L))
+        const lambda = Math.max(0.35 * tau, 1.0 * deadL);
+        kp = (tau + 0.5 * deadL) / (kDc * (lambda + 0.5 * deadL));
+        const ti = Math.min(tau + 0.5 * deadL, 4 * (lambda + deadL));
+        const td = (tau * deadL) / (2 * tau + deadL);
+        ki = kp / Math.max(0.08, ti);
+        kd = kp * td;
+        summary = `IMC / Lambda Tuning (λ=${lambda.toFixed(2)}s, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
+      }
     } else {
       // Cohen-Coon FOPDT PID
       const r = deadL / tau;
@@ -1700,16 +1858,20 @@ export function tuneWithRule(
       summary = `Cohen-Coon Tuning (R=L/τ=${r.toFixed(2)}, K=${kDc.toFixed(2)})`;
     }
 
-    kp = round2(clamp(kp, 0.2, 20.0));
-    ki = round2(clamp(ki, 0.0, 20.0));
-    kd = round2(clamp(kd, 0.0, 8.0));
+    kp = round2(clamp(kp, 0.2, 50.0));
+    ki = round2(clamp(ki, 0.0, 40.0));
+    kd = round2(clamp(kd, 0.0, 20.0));
 
-    const tunedBlocks = blocks.map((b) =>
-      PID_TUNABLE_KINDS.has(b.kind)
-        ? { ...b, params: { ...b.params, kp, ki, kd } }
-        : b
-    );
+    const tunedBlocks = applyControllerGains(blocks, { kp, ki, kd });
     const metrics = analyzeDiagramGraph(tunedBlocks, wires, 5.0, solver);
+    if (!metrics.isStable) {
+      const fallback = tuneWithRule(blocks, wires, solver, 'optimizer');
+      return {
+        ...fallback,
+        method,
+        summary: `${summary} → Optimizer stabilized`,
+      };
+    }
     return { kp, ki, kd, method, summary, metrics };
   }
 
@@ -1718,17 +1880,13 @@ export function tuneWithRule(
   let bestScore = Infinity;
 
   const kpGrid = [2.0, 4.5, 7.5, 10.5, 14.0, 18.0];
-  const kiGrid = [1.5, 3.5, 6.5, 9.5, 12.5, 16.0];
+  const kiGrid = [0.5, 1.5, 3.5, 6.5, 9.5, 12.5, 16.0];
   const kdGrid = [0.6, 1.4, 2.4, 3.5, 4.8];
 
   for (const kp of kpGrid) {
     for (const ki of kiGrid) {
       for (const kd of kdGrid) {
-        const testBlocks = blocks.map((b) =>
-          PID_TUNABLE_KINDS.has(b.kind)
-            ? { ...b, params: { ...b.params, kp, ki, kd } }
-            : b
-        );
+        const testBlocks = applyControllerGains(blocks, { kp, ki, kd });
         const res = analyzeDiagramGraph(testBlocks, wires, 2.5, 'RK4');
         if (!res.isStable) continue;
         const overshootPenalty = res.overshootPct > 4.5 ? (res.overshootPct - 4.5) * 10 : 0;
@@ -1742,11 +1900,7 @@ export function tuneWithRule(
     }
   }
 
-  const finalBlocks = blocks.map((b) =>
-    PID_TUNABLE_KINDS.has(b.kind)
-      ? { ...b, params: { ...b.params, ...best } }
-      : b
-  );
+  const finalBlocks = applyControllerGains(blocks, best);
   const metrics = analyzeDiagramGraph(finalBlocks, wires, 5.0, solver);
   return {
     ...best,

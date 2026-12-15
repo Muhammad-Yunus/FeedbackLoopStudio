@@ -6,13 +6,15 @@ import {
   PinOff16Regular,
 } from '@fluentui/react-icons';
 import { BodePlotChart, StepResponseChart } from './StepBodeCharts';
-import type { RobustnessSweepResult, StabilityAnalysis } from '../types/control';
+import type { RobustnessSweepResult, StabilityAnalysis, StepPoint } from '../types/control';
 
 interface RightInspectorPanelProps {
   analysis: StabilityAnalysis;
   baselineAnalysis: StabilityAnalysis | null;
   onTogglePinBaseline: () => void;
   robustnessResult: RobustnessSweepResult | null;
+  hardwareStepData?: StepPoint[] | null;
+  targetControllerLabel?: string;
   simTime: number;
   kp: number;
   ki: number;
@@ -89,6 +91,8 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   baselineAnalysis,
   onTogglePinBaseline,
   robustnessResult,
+  hardwareStepData = null,
+  targetControllerLabel,
   simTime,
   kp,
   ki,
@@ -163,9 +167,10 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             peakTime={analysis.peakTime}
             peakValue={analysis.peakValue}
             settlingTime={analysis.settlingTime}
-            maxTime={simTime === 5.0 ? 2.5 : simTime}
+            maxTime={simTime}
             baselineStepData={baselineAnalysis?.stepData ?? null}
             robustnessEnvelope={robustnessResult?.envelope ?? null}
+            hardwareStepData={hardwareStepData}
           />
 
           {baselineAnalysis && deltaOs !== null && deltaTs !== null && (
@@ -222,15 +227,22 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
           </div>
 
           <div className="text-[11.5px] leading-[1.4] text-[#242424]">
-            <div className="font-semibold">AI Recommendation:</div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">AI Recommendation:</span>
+              {targetControllerLabel && (
+                <span className="px-1.5 py-0.5 rounded-[4px] bg-[#EBF3FC] text-[#005A9E] text-[9.5px] font-medium truncate max-w-[140px]">
+                  {targetControllerLabel}
+                </span>
+              )}
+            </div>
             <div className="text-[#424242] mt-0.5">{aiRecommendationText}</div>
           </div>
 
           {/* 3 Interactive Fluent Sliders */}
           <div className="space-y-2 pt-0.5">
-            <SliderRow label="Kp:" value={kp} min={0} max={20} step={0.1} onChange={onChangeKp} />
-            <SliderRow label="Ki:" value={ki} min={0} max={20} step={0.1} onChange={onChangeKi} />
-            <SliderRow label="Kd:" value={kd} min={0} max={8} step={0.02} onChange={onChangeKd} />
+            <SliderRow label="Kp:" value={kp} min={0} max={50} step={0.1} onChange={onChangeKp} />
+            <SliderRow label="Ki:" value={ki} min={0} max={40} step={0.1} onChange={onChangeKi} />
+            <SliderRow label="Kd:" value={kd} min={0} max={20} step={0.02} onChange={onChangeKd} />
           </div>
 
           {/* Action Buttons */}

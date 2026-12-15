@@ -14,6 +14,7 @@ interface StepPlotProps {
   large?: boolean;
   baselineStepData?: StepPoint[] | null;
   robustnessEnvelope?: RobustnessEnvelopePoint[] | null;
+  hardwareStepData?: StepPoint[] | null;
 }
 
 export const StepResponseChart: React.FC<StepPlotProps> = ({
@@ -29,6 +30,7 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   large = false,
   baselineStepData = null,
   robustnessEnvelope = null,
+  hardwareStepData = null,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [cursorAIdx, setCursorAIdx] = useState<number | null>(null);
@@ -50,9 +52,13 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   const visibleEnv = robustnessEnvelope
     ? robustnessEnvelope.filter((p) => p.t <= maxTime + 0.02)
     : null;
+  const visibleHw = hardwareStepData
+    ? hardwareStepData.filter((p) => p.t <= maxTime + 0.02)
+    : null;
 
   const allVals = visiblePts.map((p) => p.y);
   if (visibleBaseline) allVals.push(...visibleBaseline.map((p) => p.y));
+  if (visibleHw) allVals.push(...visibleHw.map((p) => p.y));
   if (visibleEnv) {
     allVals.push(...visibleEnv.map((p) => p.minY), ...visibleEnv.map((p) => p.maxY));
   }
@@ -107,6 +113,12 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
         .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.u).toFixed(1)}`)
         .join(' ')
     : '';
+  const pathHw =
+    visibleHw && visibleHw.length > 1
+      ? visibleHw
+          .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.y).toFixed(1)}`)
+          .join(' ')
+      : '';
 
   const refY = mapY(targetRef);
   const peakX = mapX(peakTime);
@@ -159,10 +171,15 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
 
   return (
     <div className="w-full">
-      <div className="flex items-center justify-between mb-0.5">
+      <div className="flex items-center justify-between mb-0.5 gap-2">
         <span className="text-[10.5px] font-semibold text-[#242424] mx-auto">
           Step Response
         </span>
+        {visibleHw && visibleHw.length > 1 && (
+          <span className="text-[9.5px] font-semibold text-[#107C10] whitespace-nowrap">
+            ● STM32 RX
+          </span>
+        )}
         {(cursorA || cursorB) && (
           <button
             type="button"
@@ -339,6 +356,9 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
         {showControl && <path d={pathCtrl} fill="none" stroke="#C42B1C" strokeWidth="1.3" />}
         {showError && <path d={pathErr} fill="none" stroke="#008272" strokeWidth="1.3" />}
         <path d={pathY} fill="none" stroke="#0078D4" strokeWidth="1.75" strokeLinejoin="round" />
+        {pathHw && (
+          <path d={pathHw} fill="none" stroke="#107C10" strokeWidth="1.6" strokeLinejoin="round" />
+        )}
 
         {/* Dual Scope Cursors A & B */}
         {cursorA && (

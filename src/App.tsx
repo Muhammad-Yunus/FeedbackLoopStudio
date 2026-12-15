@@ -8,7 +8,6 @@ import { RightInspectorPanel } from './components/RightInspectorPanel';
 import { AiChatPanel } from './components/AiChatPanel';
 import { StatusBar } from './components/StatusBar';
 import { NyquistModal } from './components/NyquistModal';
-import { AiAssistantModal } from './components/AiAssistantModal';
 import {
   ExpandedPlotsModal,
   HelpModal,
@@ -60,6 +59,7 @@ import type {
   HilTransportStats,
   SolverMethod,
   StabilityAnalysis,
+  StepPoint,
   TuningMethod,
 } from './types/control';
 
@@ -248,10 +248,12 @@ export default function App() {
   const [hilPortName, setHilPortName] = useState('COM4 (Sim)');
   const [baudRate, setBaudRate] = useState(115200);
   const [hilStats, setHilStats] = useState<Omit<HilTransportStats, 'mode'>>({
-    rxFrames: 4,
+    rxFrames: 0,
     txFrames: 0,
     crcErrors: 0,
   });
+  const [hardwareTrace, setHardwareTrace] = useState<StepPoint[]>([]);
+  const hwTraceT0Ref = useRef<number | null>(null);
   const serialPortRef = useRef<WebSerialPortLike | null>(null);
   const serialReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const rxBufferRef = useRef<Uint8Array>(new Uint8Array(0));
@@ -266,18 +268,22 @@ export default function App() {
   const [showCopilotCard, setShowCopilotCard] = useState(true);
   const [aiCustomSummary, setAiCustomSummary] = useState<string | null>(null);
   const [nyquistOpen, setNyquistOpen] = useState(false);
-  const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiChatOpen, setAiChatOpen] = useState(false);
   const [aiMessages, setAiMessages] = useState<AiChatMessage[]>([]);
   const [aiChatSending, setAiChatSending] = useState(false);
   const [aiActiveToolStatus, setAiActiveToolStatus] = useState<string | null>(null);
   const aiApiHistoryRef = useRef<GeminiContent[]>([]);
+  const diagramMutationEpochRef = useRef<number>(0);
+  const sendHilRef = useRef<
+    ((runEnable: boolean, resetIntegrator?: boolean, overrideGains?: { kp: number; ki: number; kd: number }) => Promise<void>) | null
+  >(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [expandedPlotsOpen, setExpandedPlotsOpen] = useState(false);
 
   const pushSnapshot = useCallback(() => {
+    diagramMutationEpochRef.current += 1;
     setPastHistory((prev) => [
       ...prev.slice(-49),
       {
@@ -324,9 +330,29 @@ export default function App() {
     [robustnessEnabled, blocks, wires, simTime, solver, disturbance]
   );
 
-  const kp = analysis.compiled.effectiveKp;
-  const ki = analysis.compiled.effectiveKi;
-  const kd = analysis.compiled.effectiveKd;
+  const activeControllerBlock = useMemo(() => {
+    if (selectedBlockId) {
+      const selected = blocks.find((b) => b.id === selectedBlockId);
+      if (selected && PID_TUNABLE_KINDS.has(selected.kind)) return selected;
+    }
+    const primaryId = analysis.compiled.controllerBlockId;
+    return (
+      (primaryId ? blocks.find((b) => b.id === primaryId) : undefined) ??
+      blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))
+    );
+  }, [blocks, selectedBlockId, analysis.compiled.controllerBlockId]);
+
+  const primaryControllerBlock = useMemo(() => {
+    const primaryId = analysis.compiled.controllerBlockId;
+    return (
+      (primaryId ? blocks.find((b) => b.id === primaryId) : undefined) ??
+      blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))
+    );
+  }, [blocks, analysis.compiled.controllerBlockId]);
+
+  const kp = activeControllerBlock?.params.kp ?? analysis.compiled.effectiveKp;
+  const ki = activeControllerBlock?.params.ki ?? analysis.compiled.effectiveKi;
+  const kd = activeControllerBlock?.params.kd ?? analysis.compiled.effectiveKd;
   const plantNum = analysis.compiled.effectivePlantNum;
   const plantDen = analysis.compiled.effectivePlantDen;
 
@@ -342,6 +368,8 @@ export default function App() {
     );
     return src?.params.stepAmplitude ?? src?.params.dcOffset ?? 1.0;
   }, [blocks]);
+  const activeSetpointRef = useRef(activeSetpoint);
+  activeSetpointRef.current = activeSetpoint;
 
   const activeFfGain = useMemo(() => {
     const ffBlk = blocks.find((b) => b.kind === 'feedforward_gain');
@@ -359,10 +387,19 @@ export default function App() {
     const discreteBlk = blocks.find(
       (b) => b.kind === 'digital_pid' || b.kind === 'zoh'
     );
-    const pidBlk = blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
     const ts = Math.max(0.0005, discreteBlk?.params.sampleTime ?? 0.001);
-    const compensators = blocks
-      .filter((b) => COMPENSATOR_FILTER_KINDS.has(b.kind))
+    const fbIds = new Set(analysis.compiled.feedbackBlockIds);
+    const forwardCompensators = blocks
+      .filter((b) => COMPENSATOR_FILTER_KINDS.has(b.kind) && !fbIds.has(b.id))
+      .map((b) => {
+        const tf = getBlockTransferFunction(b);
+        return {
+          title: `${b.title} (${b.id})`,
+          ...discretizeBiquadTustin(tf.num, tf.den, ts),
+        };
+      });
+    const feedbackCompensators = blocks
+      .filter((b) => COMPENSATOR_FILTER_KINDS.has(b.kind) && fbIds.has(b.id))
       .map((b) => {
         const tf = getBlockTransferFunction(b);
         return {
@@ -371,17 +408,29 @@ export default function App() {
         };
       });
 
+    const fwKp = primaryControllerBlock?.params.kp ?? analysis.compiled.effectiveKp;
+    const fwKi = primaryControllerBlock?.params.ki ?? analysis.compiled.effectiveKi;
+    const fwKd = primaryControllerBlock?.params.kd ?? analysis.compiled.effectiveKd;
+
     return generateStm32CppCode({
-      kp,
-      ki,
-      kd,
+      kp: fwKp,
+      ki: fwKi,
+      kd: fwKd,
       ts,
       baudRate,
       uMin: satBlk?.params.satMin ?? -12.0,
       uMax: satBlk?.params.satMax ?? 12.0,
       sensorGain: analysis.compiled.effectiveSensorGain,
       ffGain: activeFfGain,
-      filterN: pidBlk?.params.filterN ?? 80.0,
+      filterN: primaryControllerBlock?.params.filterN ?? 80.0,
+      setpointWeightB:
+        primaryControllerBlock?.kind === 'pid_2dof'
+          ? primaryControllerBlock.params.setpointWeightB ?? 1.0
+          : 1.0,
+      setpointWeightC:
+        primaryControllerBlock?.kind === 'pid_2dof'
+          ? primaryControllerBlock.params.setpointWeightC ?? 1.0
+          : 1.0,
       setpoint: activeSetpoint,
       projectFilename,
       closedLoopNum: analysis.closedLoopNum,
@@ -389,13 +438,12 @@ export default function App() {
       plantNum,
       plantDen,
       isMultiLoop: analysis.compiled.isMultiLoop,
-      compensators,
+      forwardCompensators,
+      feedbackCompensators,
     });
   }, [
     blocks,
-    kp,
-    ki,
-    kd,
+    primaryControllerBlock,
     baudRate,
     activeFfGain,
     activeSetpoint,
@@ -447,29 +495,12 @@ export default function App() {
     }
   }, [latestStepPt, analysis.compiled.solveTimeMs, analysis.compiled.stepCount, isSimulating]);
 
-  const [hilPackets, setHilPackets] = useState<HilPacket[]>(() => {
-    const indices = [15, 30, 45, 60].filter((idx) => idx < analysis.stepData.length);
-    return indices
-      .reverse()
-      .map((idx, i) =>
-        buildHilPacketFromStep(
-          100 + (indices.length - i) * 100,
-          analysis.stepData[idx],
-          analysis.compiled.solveTimeMs
-        )
-      );
-  });
+  const [hilPackets, setHilPackets] = useState<HilPacket[]>([]);
 
   const initializedLogsRef = useRef(false);
   const [logs, setLogs] = useState<ConsoleLogEntry[]>(() => {
     const ts = nowTimestamp();
     const tExpr = `(${formatPoly(analysis.closedLoopNum)}) / (${formatPoly(analysis.closedLoopDen)})`;
-    const sample1 = analysis.stepData[Math.min(10, analysis.stepData.length - 1)] ?? latestStepPt;
-    const sample2 = analysis.stepData[Math.min(20, analysis.stepData.length - 1)] ?? latestStepPt;
-    const sample3 = analysis.stepData[Math.min(30, analysis.stepData.length - 1)] ?? latestStepPt;
-    const p1 = buildHilPacketFromStep(101, sample1, analysis.compiled.solveTimeMs);
-    const p2 = buildHilPacketFromStep(201, sample2, analysis.compiled.solveTimeMs);
-    const p3 = buildHilPacketFromStep(301, sample3, analysis.compiled.solveTimeMs);
 
     return [
       {
@@ -494,14 +525,8 @@ export default function App() {
         id: 'init-4',
         timestamp: ts,
         level: 'INFO',
-        message: 'HIL: STM32F405 telemetry loop ready on COM4 @ 115200 bps',
+        message: 'HIL: STM32F405 telemetry loop ready on COM4 (Sim) @ 115200 bps (100 Hz TX / 1 kHz ISR)',
       },
-      ...[p1, p2, p3].map((p, idx) => ({
-        id: `init-rx-${idx}`,
-        timestamp: ts,
-        level: 'HIL RX' as const,
-        message: `[1000 Hz]: { t: ${p.t.toFixed(3)}s, e: ${p.error.toFixed(3)}, u: ${p.u.toFixed(2)}V, y: ${p.y.toFixed(2)}V, pwm: ${p.pwmPct.toFixed(1)}% }`,
-      })),
     ];
   });
 
@@ -523,6 +548,7 @@ export default function App() {
 
   const handleUndo = useCallback(() => {
     if (pastHistory.length === 0) return;
+    diagramMutationEpochRef.current += 1;
     const target = pastHistory[pastHistory.length - 1];
     setFutureHistory((prev) => [
       ...prev,
@@ -538,6 +564,7 @@ export default function App() {
 
   const handleRedo = useCallback(() => {
     if (futureHistory.length === 0) return;
+    diagramMutationEpochRef.current += 1;
     const target = futureHistory[futureHistory.length - 1];
     setPastHistory((prev) => [
       ...prev,
@@ -584,6 +611,9 @@ export default function App() {
         }
         setSelectedBlockId(null);
         setBaselineAnalysis(null);
+        setHilPackets([]);
+        setHardwareTrace([]);
+        hwTraceT0Ref.current = null;
         appendLog('INFO', `Loaded project ${parsed.projectFilename || file.name} (${parsed.blocks.length} blocks).`);
       } catch {
         appendLog('WARN', `Failed to parse project JSON from ${file.name}.`);
@@ -637,6 +667,8 @@ export default function App() {
       setAiActiveToolStatus('Thinking & analyzing control loop...');
 
       const snapshotBefore = liveStateRef.current;
+      const epochAtStart = diagramMutationEpochRef.current;
+      let abortedByConcurrentEdit = false;
       let workingBlocks = cloneBlocks(snapshotBefore.blocks);
       let workingWires = cloneWires(snapshotBefore.wires);
       let workingFilename = snapshotBefore.projectFilename;
@@ -773,6 +805,10 @@ export default function App() {
                 continue;
               }
 
+              if (diagramMutationEpochRef.current !== epochAtStart) {
+                abortedByConcurrentEdit = true;
+                break;
+              }
               ensureUndoSaved();
               const nextNameRaw =
                 typeof args.projectFilename === 'string' && args.projectFilename.trim()
@@ -831,6 +867,10 @@ export default function App() {
                 },
               });
             } else if (name === 'update_block_parameters') {
+              if (diagramMutationEpochRef.current !== epochAtStart) {
+                abortedByConcurrentEdit = true;
+                break;
+              }
               setAiActiveToolStatus('Updating controller & plant parameters...');
               const updates = Array.isArray(args.updates) ? args.updates : [];
               const updatedIds: string[] = [];
@@ -863,6 +903,17 @@ export default function App() {
                 workingDisturbance
               );
               setBlocks(workingBlocks);
+              const primaryCtrl =
+                (workingAnalysis.compiled.controllerBlockId
+                  ? workingBlocks.find((b) => b.id === workingAnalysis.compiled.controllerBlockId)
+                  : undefined) ?? workingBlocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
+              if (primaryCtrl && updatedIds.includes(primaryCtrl.id) && sendHilRef.current) {
+                void sendHilRef.current(true, false, {
+                  kp: primaryCtrl.params.kp ?? workingAnalysis.compiled.effectiveKp,
+                  ki: primaryCtrl.params.ki ?? workingAnalysis.compiled.effectiveKi,
+                  kd: primaryCtrl.params.kd ?? workingAnalysis.compiled.effectiveKd,
+                });
+              }
               appendLog('AI', `AI updated block parameters on [${updatedIds.join(', ') || 'none'}].`);
 
               executedBadges.push({
@@ -892,6 +943,10 @@ export default function App() {
                 },
               });
             } else if (name === 'modify_blocks_or_wires') {
+              if (diagramMutationEpochRef.current !== epochAtStart) {
+                abortedByConcurrentEdit = true;
+                break;
+              }
               setAiActiveToolStatus('Modifying schematic blocks & wiring...');
               ensureUndoSaved();
               const rmBlocks = new Set(
@@ -1028,6 +1083,10 @@ export default function App() {
                 typeof args.autoTuneRule === 'string' &&
                 validTuneRules.includes(args.autoTuneRule as TuningMethod)
               ) {
+                if (diagramMutationEpochRef.current !== epochAtStart) {
+                  abortedByConcurrentEdit = true;
+                  break;
+                }
                 ensureUndoSaved();
                 const tuned = tuneWithRule(
                   workingBlocks,
@@ -1035,8 +1094,11 @@ export default function App() {
                   workingSolver,
                   args.autoTuneRule as TuningMethod
                 );
+                const targetTuneId =
+                  workingAnalysis.compiled.controllerBlockId ??
+                  workingBlocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
                 workingBlocks = workingBlocks.map((blk) =>
-                  PID_TUNABLE_KINDS.has(blk.kind)
+                  blk.id === targetTuneId
                     ? {
                         ...blk,
                         params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
@@ -1044,6 +1106,13 @@ export default function App() {
                     : blk
                 );
                 setBlocks(workingBlocks);
+                if (sendHilRef.current) {
+                  void sendHilRef.current(true, false, {
+                    kp: tuned.kp,
+                    ki: tuned.ki,
+                    kd: tuned.kd,
+                  });
+                }
               }
 
               workingAnalysis = analyzeDiagramGraph(
@@ -1098,7 +1167,25 @@ export default function App() {
             }
           }
 
+          if (abortedByConcurrentEdit) {
+            break;
+          }
+
           sessionContents.push({ role: 'user', parts: fnResponses });
+        }
+
+        if (abortedByConcurrentEdit) {
+          setAiMessages((prev) => [
+            ...prev,
+            {
+              id: `ast-${Date.now()}`,
+              role: 'assistant',
+              text: 'Perubahan AI dibatalkan karena Anda mengedit diagram secara bersamaan. Silakan kirim ulang instruksi agar sinkron dengan skematik terbaru.',
+              timestamp: nowTimestamp(),
+              actions: executedBadges.length > 0 ? executedBadges : undefined,
+            },
+          ]);
+          return;
         }
 
         // Keep trimmed multi-turn context starting strictly on a clean user text turn
@@ -1163,18 +1250,22 @@ export default function App() {
     return `Overshoot is ${os.toFixed(1)}% (<5% target), Settling: ${analysis.settlingTime.toFixed(2)}s, PM: +${pm.toFixed(1)}°.`;
   }, [aiCustomSummary, analysis]);
 
+  const targetControllerId = activeControllerBlock?.id ?? null;
   const updatePidGain = useCallback(
     (field: 'kp' | 'ki' | 'kd', value: number) => {
+      diagramMutationEpochRef.current += 1;
       setAiCustomSummary(null);
-      setBlocks((prev) =>
-        prev.map((blk) =>
-          PID_TUNABLE_KINDS.has(blk.kind)
+      setBlocks((prev) => {
+        const targetId =
+          targetControllerId ?? prev.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
+        return prev.map((blk) =>
+          blk.id === targetId
             ? { ...blk, params: { ...blk.params, [field]: value } }
             : blk
-        )
-      );
+        );
+      });
     },
-    []
+    [targetControllerId]
   );
 
   const sendHilCommandToHardware = useCallback(
@@ -1225,6 +1316,7 @@ export default function App() {
     },
     [hilMode, activeSetpoint, kp, ki, kd, activeFfGain, appendLog]
   );
+  sendHilRef.current = sendHilCommandToHardware;
 
   const handleApplyTuning = () => {
     const tStr = `(${formatPoly(analysis.closedLoopNum)}) / (${formatPoly(analysis.closedLoopDen)})`;
@@ -1254,7 +1346,7 @@ export default function App() {
       });
       appendLog(
         'HIL RX',
-        `[1000 Hz]: { t: ${pkt.t.toFixed(3)}s, e: ${pkt.error.toFixed(3)}, u: ${pkt.u.toFixed(2)}V, y: ${pkt.y.toFixed(2)}V, pwm: ${pkt.pwmPct.toFixed(1)}% }`
+        `[100 Hz TX / 1 kHz ISR]: { t: ${pkt.t.toFixed(3)}s, e: ${pkt.error.toFixed(3)}, u: ${pkt.u.toFixed(2)}V, y: ${pkt.y.toFixed(2)}V, pwm: ${pkt.pwmPct.toFixed(1)}% }`
       );
     }
   };
@@ -1263,9 +1355,13 @@ export default function App() {
     pushSnapshot();
     setAiCustomSummary(null);
     const tuned = tuneWithRule(blocks, wires, solver, method);
+    const tuneTargetId =
+      analysis.compiled.controllerBlockId ??
+      activeControllerBlock?.id ??
+      blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
     setBlocks((prev) =>
       prev.map((blk) =>
-        PID_TUNABLE_KINDS.has(blk.kind)
+        blk.id === tuneTargetId
           ? {
               ...blk,
               params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
@@ -1319,7 +1415,7 @@ export default function App() {
           setHilStats((prev) => ({ ...prev, rxFrames: prev.rxFrames + 1 }));
           appendLog(
             'HIL RX',
-            `[1000 Hz]: { t: ${pkt.t.toFixed(3)}s, e: ${pkt.error.toFixed(3)}, u: ${pkt.u.toFixed(2)}V, y: ${pkt.y.toFixed(2)}V, pwm: ${pkt.pwmPct.toFixed(1)}% }`
+            `[100 Hz TX / 1 kHz ISR]: { t: ${pkt.t.toFixed(3)}s, e: ${pkt.error.toFixed(3)}, u: ${pkt.u.toFixed(2)}V, y: ${pkt.y.toFixed(2)}V, pwm: ${pkt.pwmPct.toFixed(1)}% }`
           );
         }
       }
@@ -1351,6 +1447,11 @@ export default function App() {
     }
     setSimProgressPct(0);
     setIsSimulating(true);
+    setHardwareTrace([]);
+    hwTraceT0Ref.current = null;
+    if (hilMode === 'physical') {
+      setHilPackets([]);
+    }
     if (hilConnected) {
       void sendHilCommandToHardware(true, true);
     }
@@ -1453,6 +1554,9 @@ export default function App() {
       rxBufferRef.current = new Uint8Array(0);
       setHilMode('physical');
       setHilPortName(usbLabel);
+      setHilPackets([]);
+      setHardwareTrace([]);
+      hwTraceT0Ref.current = null;
       setBottomTab('webserial');
       appendLog('INFO', `Physical WebSerial port opened (${usbLabel}) @ ${baudRate} bps.`);
 
@@ -1505,6 +1609,19 @@ export default function App() {
               if (packets.length > 0) {
                 const latest = packets[packets.length - 1];
                 setHilPackets((prev) => [...packets.slice().reverse(), ...prev].slice(0, 60));
+                const newTracePts: StepPoint[] = packets.map((pkt) => {
+                  if (hwTraceT0Ref.current === null || pkt.t < hwTraceT0Ref.current) {
+                    hwTraceT0Ref.current = pkt.t;
+                  }
+                  return {
+                    t: Number((pkt.t - hwTraceT0Ref.current).toFixed(4)),
+                    y: pkt.y,
+                    r: activeSetpointRef.current,
+                    u: pkt.u,
+                    e: pkt.error,
+                  };
+                });
+                setHardwareTrace((prev) => [...prev, ...newTracePts].slice(-600));
                 setHilTelemetry({
                   adcVolts: latest.adcVolts,
                   pwmPct: latest.pwmPct,
@@ -1595,6 +1712,9 @@ export default function App() {
     pushSnapshot();
     setAiCustomSummary(null);
     setBaselineAnalysis(null);
+    setHilPackets([]);
+    setHardwareTrace([]);
+    hwTraceT0Ref.current = null;
     setProjectFilename(preset.filename);
     setBlocks(cloneBlocks(preset.blocks));
     setWires(cloneWires(preset.wires));
@@ -1673,10 +1793,12 @@ export default function App() {
             selectedBlockId={selectedBlockId}
             onSelectBlock={setSelectedBlockId}
             onDragStartSnapshot={pushSnapshot}
-            onMoveBlock={(id, x, y) =>
-              setBlocks((prev) => prev.map((b) => (b.id === id ? { ...b, x, y } : b)))
-            }
+            onMoveBlock={(id, x, y) => {
+              diagramMutationEpochRef.current += 1;
+              setBlocks((prev) => prev.map((b) => (b.id === id ? { ...b, x, y } : b)));
+            }}
             onUpdateBlockParams={(id, params) => {
+              diagramMutationEpochRef.current += 1;
               setAiCustomSummary(null);
               setBlocks((prev) => prev.map((b) => (b.id === id ? { ...b, params } : b)));
             }}
@@ -1706,6 +1828,9 @@ export default function App() {
               pushSnapshot();
               setAiCustomSummary(null);
               setBaselineAnalysis(null);
+              setHilPackets([]);
+              setHardwareTrace([]);
+              hwTraceT0Ref.current = null;
               setProjectFilename('Quad_Motor_HIL.csd');
               setBlocks(cloneBlocks(DEFAULT_BLOCKS));
               setWires(cloneWires(DEFAULT_WIRES));
@@ -1775,6 +1900,12 @@ export default function App() {
             setBaselineAnalysis((prev) => (prev ? null : analysis))
           }
           robustnessResult={robustnessResult}
+          hardwareStepData={hilMode === 'physical' && hardwareTrace.length > 1 ? hardwareTrace : null}
+          targetControllerLabel={
+            activeControllerBlock
+              ? `${activeControllerBlock.title} (${activeControllerBlock.id})`
+              : undefined
+          }
           simTime={simTime}
           kp={kp}
           ki={ki}
@@ -1832,32 +1963,6 @@ export default function App() {
         kd={kd}
       />
 
-      <AiAssistantModal
-        open={aiModalOpen}
-        onClose={() => setAiModalOpen(false)}
-        kp={kp}
-        ki={ki}
-        kd={kd}
-        plantNum={plantNum}
-        plantDen={plantDen}
-        analysis={analysis}
-        onApplyRecommended={(newKp, newKi, newKd, summary) => {
-          pushSnapshot();
-          setBlocks((prev) =>
-            prev.map((blk) =>
-              PID_TUNABLE_KINDS.has(blk.kind)
-                ? { ...blk, params: { ...blk.params, kp: newKp, ki: newKi, kd: newKd } }
-                : blk
-            )
-          );
-          setAiCustomSummary(summary);
-          appendLog(
-            'AI',
-            `Applied Co-Pilot gains: Kp=${newKp.toFixed(2)}, Ki=${newKi.toFixed(2)}, Kd=${newKd.toFixed(2)} — ${summary}`
-          );
-        }}
-      />
-
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -1867,6 +1972,7 @@ export default function App() {
         onChangeSimTime={setSimTime}
         baudRate={baudRate}
         onChangeBaudRate={setBaudRate}
+        hilMode={hilMode}
       />
 
       <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
@@ -1881,6 +1987,7 @@ export default function App() {
         simTime={simTime}
         baselineStepData={baselineAnalysis?.stepData ?? null}
         robustnessEnvelope={robustnessResult?.envelope ?? null}
+        hardwareStepData={hilMode === 'physical' && hardwareTrace.length > 1 ? hardwareTrace : null}
       />
     </div>
   );

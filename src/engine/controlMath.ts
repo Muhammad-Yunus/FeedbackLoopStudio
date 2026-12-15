@@ -852,6 +852,8 @@ export interface CppCodegenContext {
   sensorGain?: number;
   ffGain?: number;
   filterN?: number;
+  setpointWeightB?: number;
+  setpointWeightC?: number;
   setpoint?: number;
   projectFilename?: string;
   closedLoopNum?: number[];
@@ -860,6 +862,20 @@ export interface CppCodegenContext {
   plantDen?: number[];
   isMultiLoop?: boolean;
   compensators?: CppCompensatorSection[];
+  forwardCompensators?: CppCompensatorSection[];
+  feedbackCompensators?: CppCompensatorSection[];
+}
+
+function formatBiquadTable(comps: CppCompensatorSection[]): string {
+  if (comps.length === 0) {
+    return '  { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f } // Unity pass-through';
+  }
+  return comps
+    .map(
+      (c) =>
+        `  { ${c.b0.toFixed(6)}f, ${c.b1.toFixed(6)}f, ${c.b2.toFixed(6)}f, ${c.a1.toFixed(6)}f, ${c.a2.toFixed(6)}f, 0.0f, 0.0f }, // ${c.title}`
+    )
+    .join('\n');
 }
 
 export function generateStm32CppCode(ctx: CppCodegenContext): string {
@@ -873,8 +889,11 @@ export function generateStm32CppCode(ctx: CppCodegenContext): string {
   const sensorGain = ctx.sensorGain ?? 1.0;
   const ffGain = ctx.ffGain ?? 0.0;
   const filterN = Math.max(5.0, ctx.filterN ?? 80.0);
+  const weightB = ctx.setpointWeightB ?? 1.0;
+  const weightC = ctx.setpointWeightC ?? 1.0;
   const setpoint = ctx.setpoint ?? 1.0;
-  const comps = ctx.compensators ?? [];
+  const fwdComps = ctx.forwardCompensators ?? ctx.compensators ?? [];
+  const fbComps = ctx.feedbackCompensators ?? [];
   const { num, den } = discretizePidTustin(kp, ki, kd, ts);
   const plantStr =
     ctx.plantNum && ctx.plantDen
@@ -885,37 +904,33 @@ export function generateStm32CppCode(ctx: CppCodegenContext): string {
       ? `(${formatPoly(ctx.closedLoopNum)}) / (${formatPoly(ctx.closedLoopDen)})`
       : 'Closed-Loop Transfer Function';
 
-  const biquadEntries =
-    comps.length > 0
-      ? comps
-          .map(
-            (c) =>
-              `  { ${c.b0.toFixed(6)}f, ${c.b1.toFixed(6)}f, ${c.b2.toFixed(6)}f, ${c.a1.toFixed(6)}f, ${c.a2.toFixed(6)}f, 0.0f, 0.0f }, // ${c.title}`
-          )
-          .join('\n')
-      : '  { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f } // Unity pass-through';
-
-  const arrPeriod = Math.max(99, Math.round(84000000 * ts / 84) - 1);
+  const fwdBiquadEntries = formatBiquadTable(fwdComps);
+  const fbBiquadEntries = formatBiquadTable(fbComps);
+  const arrPeriod = Math.max(99, Math.round((84000000 * ts) / 84) - 1);
 
   return `/**
  * Feedback Loop Studio — Production STM32F405 HAL HIL Firmware (C++17)
  * Project     : ${ctx.projectFilename ?? 'Quad_Motor_HIL.csd'}${ctx.isMultiLoop ? ' (Multi-Loop / Feedforward)' : ''}
  * Plant G(s)  : ${plantStr}
  * Loop  T(s)  : ${clStr}
- * Sample Fs   : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s), UART2 @ ${baudRate} bps
- * Gains       : Kp = ${kp.toFixed(3)}, Ki = ${ki.toFixed(3)}, Kd = ${kd.toFixed(3)}, N = ${filterN.toFixed(1)} rad/s
+ * Control ISR : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s), Telemetry TX: 100 Hz, UART2 @ ${baudRate} bps
+ * Gains       : Kp = ${kp.toFixed(3)}, Ki = ${ki.toFixed(3)}, Kd = ${kd.toFixed(3)}, N = ${filterN.toFixed(1)} rad/s, b = ${weightB.toFixed(2)}, c = ${weightC.toFixed(2)}
  * Tustin IIR  : b = [${num.map((v) => v.toFixed(6)).join(', ')}], a = [${den.map((v) => v.toFixed(6)).join(', ')}]
- * Compensators: ${comps.length} Biquad IIR stage(s)
+ * Compensators: ${fwdComps.length} Forward Biquad(s), ${fbComps.length} Feedback Biquad(s)
  * Wire Codec  : COBS (0x00 delimiter) + CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)
  *
- * CubeMX note: Compiles standalone out-of-the-box. If integrating into an existing
- * CubeMX main.c with peripheral init already defined, compile with -DHIL_EXTERNAL_PERIPH_INIT.
+ * CubeMX note: Compiles standalone out-of-the-box with 168 MHz PLL + GPIO init.
+ * If integrating into an existing CubeMX project, compile with -DHIL_EXTERNAL_PERIPH_INIT.
  */
 #include "stm32f4xx_hal.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+
+#ifndef HIL_TX_PERIOD_MS
+#define HIL_TX_PERIOD_MS 10u  // 100 Hz telemetry TX (decimated from TIM2 control ISR)
+#endif
 
 namespace feedback_loop {
 
@@ -927,6 +942,8 @@ struct ControlConfig {
   float ts;
   float ff_gain;
   float sensor_gain;
+  float weight_b;
+  float weight_c;
   float out_min;
   float out_max;
 };
@@ -951,10 +968,11 @@ struct BiquadFilter {
 class DiscretePidController {
  public:
   explicit constexpr DiscretePidController(const ControlConfig& cfg)
-      : cfg_(cfg), i_acc_(0.0f), d_state_(0.0f), prev_err_(0.0f) {}
+      : cfg_(cfg), i_acc_(0.0f), prev_i_acc_(0.0f), d_state_(0.0f), prev_err_(0.0f) {}
 
   void reset() noexcept {
     i_acc_ = 0.0f;
+    prev_i_acc_ = 0.0f;
     d_state_ = 0.0f;
     prev_err_ = 0.0f;
   }
@@ -966,18 +984,23 @@ class DiscretePidController {
     cfg_.ff_gain = ff_gain;
   }
 
-  float step(float setpoint_r, float y_meas_raw, float* err_out) noexcept {
-    const float y_fb = y_meas_raw * cfg_.sensor_gain;
+  float sensor_gain() const noexcept { return cfg_.sensor_gain; }
+
+  float step_feedback(float setpoint_r, float y_fb, float* err_out) noexcept {
     const float err = setpoint_r - y_fb;
     if (err_out) *err_out = err;
 
+    const float p_err = (cfg_.weight_b * setpoint_r) - y_fb;
+    const float d_err = (cfg_.weight_c * setpoint_r) - y_fb;
+
+    prev_i_acc_ = i_acc_;
     const float i_next = i_acc_ + 0.5f * cfg_.ki * cfg_.ts * (err + prev_err_);
     const float alpha = 1.0f - std::exp(-cfg_.filter_n * cfg_.ts);
-    d_state_ += (err - d_state_) * alpha;
-    const float d_term = cfg_.kd * cfg_.filter_n * (err - d_state_);
+    d_state_ += (d_err - d_state_) * alpha;
+    const float d_term = cfg_.kd * cfg_.filter_n * (d_err - d_state_);
 
     const float u_ff = cfg_.ff_gain * setpoint_r;
-    const float u_unsat = (cfg_.kp * err) + i_next + d_term + u_ff;
+    const float u_unsat = (cfg_.kp * p_err) + i_next + d_term + u_ff;
     const float u_sat = std::clamp(u_unsat, cfg_.out_min, cfg_.out_max);
 
     if (!((u_unsat > cfg_.out_max && err > 0.0f) ||
@@ -989,9 +1012,17 @@ class DiscretePidController {
     return u_sat;
   }
 
+  void enforce_post_filter_antiwindup(float u_pre_clamp, float u_clamped, float err) noexcept {
+    if ((u_pre_clamp > u_clamped && err > 0.0f) ||
+        (u_pre_clamp < u_clamped && err < 0.0f)) {
+      i_acc_ = prev_i_acc_;
+    }
+  }
+
  private:
   ControlConfig cfg_;
   float i_acc_;
+  float prev_i_acc_;
   float d_state_;
   float prev_err_;
 };
@@ -1090,14 +1121,21 @@ static DiscretePidController g_controller({
   .ts = ${ts.toFixed(5)}f,
   .ff_gain = ${ffGain.toFixed(4)}f,
   .sensor_gain = ${sensorGain.toFixed(4)}f,
+  .weight_b = ${weightB.toFixed(4)}f,
+  .weight_c = ${weightC.toFixed(4)}f,
   .out_min = ${uMin.toFixed(3)}f,
   .out_max = ${uMax.toFixed(3)}f
 });
 
-static BiquadFilter g_compensators[] = {
-${biquadEntries}
+static BiquadFilter g_fwd_compensators[] = {
+${fwdBiquadEntries}
 };
-constexpr uint32_t kNumCompensators = sizeof(g_compensators) / sizeof(g_compensators[0]);
+constexpr uint32_t kNumFwdCompensators = ${fwdComps.length}u;
+
+static BiquadFilter g_fb_compensators[] = {
+${fbBiquadEntries}
+};
+constexpr uint32_t kNumFbCompensators = ${fbComps.length}u;
 
 struct TelemetrySnapshot {
   uint16_t seq;
@@ -1147,15 +1185,23 @@ static void hil_handle_rx_frame(const uint8_t* raw, uint16_t len) noexcept {
   const uint8_t flags = raw[21];
 
   if (std::isfinite(sp) && std::isfinite(kp) && std::isfinite(ki) && std::isfinite(kd)) {
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    __DMB();
     g_setpoint_r = sp;
     feedback_loop::g_controller.set_gains(kp, ki, kd, std::isfinite(ff) ? ff : 0.0f);
     g_run_enable = (flags & 0x01u) ? 1u : 0u;
     if (flags & 0x02u) {
       feedback_loop::g_controller.reset();
-      for (uint32_t i = 0; i < feedback_loop::kNumCompensators; ++i) {
-        feedback_loop::g_compensators[i].reset();
+      for (uint32_t i = 0u; i < feedback_loop::kNumFwdCompensators; ++i) {
+        feedback_loop::g_fwd_compensators[i].reset();
+      }
+      for (uint32_t i = 0u; i < feedback_loop::kNumFbCompensators; ++i) {
+        feedback_loop::g_fb_compensators[i].reset();
       }
     }
+    __DMB();
+    __set_PRIMASK(primask);
   }
 }
 
@@ -1173,6 +1219,16 @@ extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef* huart) {
     } else {
       g_uart_rx_len = 0u;
     }
+    HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1u);
+  }
+}
+
+extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart) {
+  if (huart->Instance == huart2.Instance) {
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    __HAL_UART_CLEAR_FEFLAG(huart);
+    __HAL_UART_CLEAR_NEFLAG(huart);
+    g_uart_rx_len = 0u;
     HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1u);
   }
 }
@@ -1209,11 +1265,17 @@ extern "C" void TIM2_IRQHandler(void) {
     float err = 0.0f;
     float u_cmd = 0.0f;
     if (g_run_enable) {
-      u_cmd = feedback_loop::g_controller.step(g_setpoint_r, y_adc, &err);
-      for (uint32_t i = 0; i < feedback_loop::kNumCompensators; ++i) {
-        u_cmd = feedback_loop::g_compensators[i].process(u_cmd);
+      float y_fb = y_adc * feedback_loop::g_controller.sensor_gain();
+      for (uint32_t i = 0u; i < feedback_loop::kNumFbCompensators; ++i) {
+        y_fb = feedback_loop::g_fb_compensators[i].process(y_fb);
       }
-      u_cmd = std::clamp(u_cmd, ${uMin.toFixed(3)}f, ${uMax.toFixed(3)}f);
+      u_cmd = feedback_loop::g_controller.step_feedback(g_setpoint_r, y_fb, &err);
+      for (uint32_t i = 0u; i < feedback_loop::kNumFwdCompensators; ++i) {
+        u_cmd = feedback_loop::g_fwd_compensators[i].process(u_cmd);
+      }
+      const float u_clamped = std::clamp(u_cmd, ${uMin.toFixed(3)}f, ${uMax.toFixed(3)}f);
+      feedback_loop::g_controller.enforce_post_filter_antiwindup(u_cmd, u_clamped, err);
+      u_cmd = u_clamped;
     }
     g_last_control_u = u_cmd;
 
@@ -1234,20 +1296,87 @@ extern "C" void TIM2_IRQHandler(void) {
       g_tx_snapshot.pwm_permille = static_cast<uint16_t>(norm * 1000.0f);
       g_tx_snapshot.adc_mv = static_cast<uint16_t>(y_adc * 1000.0f);
       g_tx_snapshot.jitter_us = jitter_us;
+      __DMB();
       g_tx_ready = 1u;
     }
+  }
+}
+
+void hil_service_telemetry_tx(void) noexcept {
+  static uint32_t last_tx_ms = 0u;
+  if (g_tx_ready && (HAL_GetTick() - last_tx_ms) >= HIL_TX_PERIOD_MS) {
+    last_tx_ms = HAL_GetTick();
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    __DMB();
+    const feedback_loop::TelemetrySnapshot snap = g_tx_snapshot;
+    g_tx_ready = 0u;
+    __DMB();
+    __set_PRIMASK(primask);
+    hil_send_telemetry(snap);
   }
 }
 
 #ifndef HIL_EXTERNAL_PERIPH_INIT
 extern "C" void USART2_IRQHandler(void) { HAL_UART_IRQHandler(&huart2); }
 
+static void SystemClock_Config(void) {
+  RCC_OscInitTypeDef osc = {};
+  RCC_ClkInitTypeDef clk = {};
+  __HAL_RCC_PWR_CLK_ENABLE();
+  osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  osc.HSEState = RCC_HSE_ON;
+  osc.PLL.PLLState = RCC_PLL_ON;
+  osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  osc.PLL.PLLM = 8u;
+  osc.PLL.PLLN = 336u;
+  osc.PLL.PLLP = RCC_PLLP_DIV2;
+  osc.PLL.PLLQ = 7u;
+  HAL_RCC_OscConfig(&osc);
+
+  clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  clk.APB1CLKDivider = RCC_HCLK_DIV4;  // 42 MHz APB1 -> 84 MHz TIM2 clock
+  clk.APB2CLKDivider = RCC_HCLK_DIV2;  // 84 MHz APB2 -> 168/84 MHz TIM1 clock
+  HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5);
+}
+
+static void init_gpio_pins(void) {
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  GPIO_InitTypeDef gpio = {};
+
+  // PA2 (USART2_TX), PA3 (USART2_RX)
+  gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+  gpio.Mode = GPIO_MODE_AF_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  gpio.Alternate = GPIO_AF7_USART2;
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  // PA8 (TIM1_CH1 PWM output)
+  gpio.Pin = GPIO_PIN_8;
+  gpio.Mode = GPIO_MODE_AF_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+  gpio.Alternate = GPIO_AF1_TIM1;
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  // PA0 (ADC1_IN0 analog sensor input)
+  gpio.Pin = GPIO_PIN_0;
+  gpio.Mode = GPIO_MODE_ANALOG;
+  gpio.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &gpio);
+}
+
 static void init_peripherals(void) {
   HAL_Init();
+  SystemClock_Config();
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->CYCCNT = 0u;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
+  init_gpio_pins();
   __HAL_RCC_USART2_CLK_ENABLE();
   __HAL_RCC_ADC1_CLK_ENABLE();
   __HAL_RCC_TIM1_CLK_ENABLE();
@@ -1289,14 +1418,8 @@ int main(void) {
   init_peripherals();
   HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1u);
 
-  uint32_t last_tx_ms = 0u;
   while (1) {
-    if (g_tx_ready && (HAL_GetTick() - last_tx_ms) >= 10u) {
-      last_tx_ms = HAL_GetTick();
-      feedback_loop::TelemetrySnapshot snap = g_tx_snapshot;
-      g_tx_ready = 0u;
-      hil_send_telemetry(snap);
-    }
+    hil_service_telemetry_tx();
   }
 }
 #endif`;

@@ -12,7 +12,8 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '2mb' }));
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -282,25 +283,99 @@ const AI_TOOLS: FunctionDeclaration[] = [
   },
 ];
 
+const AI_RATE_WINDOW_MS = 60_000;
+const AI_RATE_MAX_REQUESTS = 30;
+const aiRateBuckets = new Map<string, number[]>();
+
+function isRateLimited(clientKey: string): boolean {
+  const now = Date.now();
+  const prev = aiRateBuckets.get(clientKey) ?? [];
+  const recent = prev.filter((ts) => now - ts < AI_RATE_WINDOW_MS);
+  if (recent.length >= AI_RATE_MAX_REQUESTS) {
+    aiRateBuckets.set(clientKey, recent);
+    return true;
+  }
+  recent.push(now);
+  aiRateBuckets.set(clientKey, recent);
+  if (aiRateBuckets.size > 500) {
+    for (const [key, times] of aiRateBuckets.entries()) {
+      if (times.every((ts) => now - ts >= AI_RATE_WINDOW_MS)) {
+        aiRateBuckets.delete(key);
+      }
+    }
+  }
+  return false;
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function validateAiContents(
+  rawContents: unknown
+): { ok: true; contents: { role: 'user' | 'model'; parts: Record<string, unknown>[] }[] } | { ok: false; error: string } {
+  if (!Array.isArray(rawContents) || rawContents.length === 0 || rawContents.length > 24) {
+    return { ok: false, error: 'Conversation contents must be an array of 1 to 24 messages.' };
+  }
+
+  const sanitized: { role: 'user' | 'model'; parts: Record<string, unknown>[] }[] = [];
+  for (const item of rawContents) {
+    if (!isPlainRecord(item)) {
+      return { ok: false, error: 'Each conversation turn must be a valid object.' };
+    }
+    const role = item.role;
+    if (role !== 'user' && role !== 'model') {
+      return { ok: false, error: 'Conversation turn role must be "user" or "model".' };
+    }
+    if (!Array.isArray(item.parts) || item.parts.length === 0 || item.parts.length > 16) {
+      return { ok: false, error: 'Each turn must contain 1 to 16 valid parts.' };
+    }
+    const cleanParts: Record<string, unknown>[] = [];
+    for (const part of item.parts) {
+      if (!isPlainRecord(part)) {
+        return { ok: false, error: 'Each message part must be an object.' };
+      }
+      const hasText = typeof part.text === 'string';
+      const hasFnCall = isPlainRecord(part.functionCall);
+      const hasFnResp = isPlainRecord(part.functionResponse);
+      if (!hasText && !hasFnCall && !hasFnResp) {
+        return { ok: false, error: 'Message part must contain text, functionCall, or functionResponse.' };
+      }
+      if (hasText && (part.text as string).length > 16000) {
+        return { ok: false, error: 'Message text exceeds maximum allowed length (16,000 chars).' };
+      }
+      cleanParts.push(part);
+    }
+    sanitized.push({ role, parts: cleanParts });
+  }
+
+  return { ok: true, contents: sanitized };
+}
+
 function parseGeminiError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err ?? 'AI request failed.');
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  let code = 500;
   try {
     const outer = JSON.parse(raw);
     const inner = outer?.error ?? outer;
-    const code = Number(inner?.code);
-    const msg = typeof inner?.message === 'string' ? inner.message : raw;
-    return {
-      status: code === 429 || code === 503 ? code : 500,
-      message: msg,
-    };
+    const parsedCode = Number(inner?.code);
+    if (Number.isFinite(parsedCode)) code = parsedCode;
   } catch {
-    const is503 = raw.includes('503') || raw.includes('UNAVAILABLE');
-    const is429 = raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED');
-    return {
-      status: is503 ? 503 : is429 ? 429 : 500,
-      message: raw,
-    };
+    if (raw.includes('503') || raw.includes('UNAVAILABLE')) code = 503;
+    else if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) code = 429;
+    else if (raw.includes('400') || raw.includes('INVALID_ARGUMENT')) code = 400;
   }
+
+  if (code === 429) {
+    return { status: 429, message: 'AI service rate limit reached. Please retry in a few seconds.' };
+  }
+  if (code === 503) {
+    return { status: 503, message: 'AI service temporarily unavailable. Please retry shortly.' };
+  }
+  if (code === 400) {
+    return { status: 400, message: 'Invalid AI request payload.' };
+  }
+  return { status: 500, message: 'AI assistant request failed due to an internal service error.' };
 }
 
 async function generateContentWithRetry(
@@ -358,6 +433,14 @@ app.get('/api/health', (_req, res) => {
 
 app.post('/api/ai-chat', async (req, res) => {
   try {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited(clientIp)) {
+      res.status(429).json({
+        error: 'Too many AI assistant requests. Please wait a moment before sending another prompt.',
+      });
+      return;
+    }
+
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -367,22 +450,41 @@ app.post('/api/ai-chat', async (req, res) => {
       return;
     }
 
-    const body = req.body ?? {};
-    const contents = Array.isArray(body.contents) ? body.contents : null;
-    const diagramSnapshot = body.diagramState ?? null;
-
-    if (!contents || contents.length === 0) {
-      res.status(400).json({ error: 'Conversation contents array is required.' });
+    if (!isPlainRecord(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
       return;
     }
 
-    const stateContext = diagramSnapshot
-      ? `\n\n### CURRENT LIVE WORKSPACE STATE\n${JSON.stringify(diagramSnapshot)}`
-      : '';
+    const validated = validateAiContents(req.body.contents);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    let stateContext = '';
+    if (req.body.diagramState !== undefined && req.body.diagramState !== null) {
+      if (typeof req.body.diagramState === 'string') {
+        if (req.body.diagramState.length > 250_000) {
+          res.status(400).json({ error: 'Diagram snapshot exceeds size limit.' });
+          return;
+        }
+        stateContext = `\n\n### CURRENT LIVE WORKSPACE STATE\n${req.body.diagramState}`;
+      } else if (isPlainRecord(req.body.diagramState)) {
+        const serialized = JSON.stringify(req.body.diagramState);
+        if (serialized.length > 250_000) {
+          res.status(400).json({ error: 'Diagram snapshot exceeds size limit.' });
+          return;
+        }
+        stateContext = `\n\n### CURRENT LIVE WORKSPACE STATE\n${serialized}`;
+      } else {
+        res.status(400).json({ error: 'diagramState must be a JSON object or string.' });
+        return;
+      }
+    }
 
     const response = await generateContentWithRetry(ai, {
       model: 'gemini-4-hydrogen',
-      contents,
+      contents: validated.contents,
       config: {
         systemInstruction: CONTROL_AGENT_SYSTEM_INSTRUCTION + stateContext,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -404,95 +506,7 @@ app.post('/api/ai-chat', async (req, res) => {
     });
   } catch (err) {
     const parsed = parseGeminiError(err);
-    res.status(parsed.status).json({ error: parsed.message });
-  }
-});
-
-app.post('/api/copilot', async (req, res) => {
-  try {
-    const body = req.body ?? {};
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 1500) : '';
-    const plantNum = Array.isArray(body.plantNum) ? body.plantNum.map(Number) : [1];
-    const plantDen = Array.isArray(body.plantDen) ? body.plantDen.map(Number) : [1, 2, 4];
-    const kp = Number(body.kp ?? 4.5);
-    const ki = Number(body.ki ?? 2.1);
-    const kd = Number(body.kd ?? 0.8);
-    const overshoot = Number(body.overshoot ?? 12.4);
-    const settlingTime = Number(body.settlingTime ?? 1.25);
-    const phaseMargin = Number(body.phaseMargin ?? 62.4);
-    const gainMargin = Number(body.gainMargin ?? 14.2);
-
-    if (!Number.isFinite(kp) || !Number.isFinite(ki) || !Number.isFinite(kd)) {
-      res.status(400).json({ error: 'Invalid PID parameters provided.' });
-      return;
-    }
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error:
-          'GEMINI_API_KEY is not configured in the environment. Please configure it in Settings > Secrets.',
-      });
-      return;
-    }
-
-    const systemContext = [
-      'You are an expert Control Systems & Hardware-in-the-Loop (HIL) Engineer inside Feedback Loop Studio.',
-      `Current plant transfer function G(s): Numerator coeffs (descending s) = [${plantNum.join(', ')}], Denominator coeffs = [${plantDen.join(', ')}].`,
-      `Current PID gains: Kp = ${kp.toFixed(2)}, Ki = ${ki.toFixed(2)}, Kd = ${kd.toFixed(2)}.`,
-      `Current closed-loop metrics: Overshoot = ${overshoot.toFixed(2)}%, Settling Time = ${settlingTime.toFixed(2)}s, Phase Margin = ${phaseMargin.toFixed(1)} deg, Gain Margin = ${gainMargin.toFixed(1)} dB.`,
-      'Recommend physically sound PID gains (Kp in [0.1, 25], Ki in [0, 15], Kd in [0, 10]) that improve stability, achieve <5% overshoot unless user asks otherwise, maintain strong phase margin (>50 deg), and provide concise engineering reasoning.',
-    ].join('\n');
-
-    const userMessage =
-      prompt ||
-      'Analyze the current closed-loop response and propose optimal PID compensation to keep overshoot under 5% with fast settling time.';
-
-    const response = await generateContentWithRetry(ai, {
-      model: 'gemini-4-hydrogen',
-      contents: `${systemContext}\n\nUser request: ${userMessage}`,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: {
-              type: Type.STRING,
-              description: 'Concise 1-2 sentence control engineering summary for the UI recommendation card.',
-            },
-            recommendedKp: {
-              type: Type.NUMBER,
-              description: 'Recommended proportional gain Kp.',
-            },
-            recommendedKi: {
-              type: Type.NUMBER,
-              description: 'Recommended integral gain Ki.',
-            },
-            recommendedKd: {
-              type: Type.NUMBER,
-              description: 'Recommended derivative gain Kd.',
-            },
-            stabilityNotes: {
-              type: Type.STRING,
-              description: 'Brief technical explanation referencing poles, damping ratio, or phase margin.',
-            },
-          },
-          required: ['summary', 'recommendedKp', 'recommendedKi', 'recommendedKd', 'stabilityNotes'],
-        },
-      },
-    });
-
-    const rawText = (response.text ?? '{}').trim();
-    const parsed = JSON.parse(rawText);
-    res.json({
-      summary: String(parsed.summary ?? ''),
-      recommendedKp: Math.max(0, Math.min(30, Number(parsed.recommendedKp ?? kp))),
-      recommendedKi: Math.max(0, Math.min(20, Number(parsed.recommendedKi ?? ki))),
-      recommendedKd: Math.max(0, Math.min(15, Number(parsed.recommendedKd ?? kd))),
-      stabilityNotes: String(parsed.stabilityNotes ?? ''),
-    });
-  } catch (err) {
-    const parsed = parseGeminiError(err);
+    console.error('[ai-chat] request failed:', err instanceof Error ? err.message : 'unknown');
     res.status(parsed.status).json({ error: parsed.message });
   }
 });

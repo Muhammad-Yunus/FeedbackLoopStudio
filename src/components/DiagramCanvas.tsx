@@ -56,10 +56,10 @@ interface DiagramCanvasProps {
 }
 
 const SOLVER_LABELS: Record<SolverMethod, string> = {
-  RK45: 'RK45 (0.1ms)',
+  RK45: 'RK45 (0.2ms)',
   RK4: 'RK4 (0.5ms)',
   Tustin: 'Tustin (1.0ms)',
-  Euler: 'Euler (0.2ms)',
+  Euler: 'Euler (0.5ms)',
 };
 
 const TF_RENDER_KINDS = new Set([
