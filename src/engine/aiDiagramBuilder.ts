@@ -321,9 +321,15 @@ export function serializeDiagramStateForAi(
       peakTimeSec: Number(analysis.peakTime.toFixed(3)),
       peakValue: Number(analysis.peakValue.toFixed(3)),
       steadyStateError: Number(analysis.steadyStateError.toFixed(4)),
-      gainMarginDb: Number(analysis.gainMarginDb.toFixed(2)),
-      phaseMarginDeg: Number(analysis.phaseMarginDeg.toFixed(2)),
-      gainCrossoverRadPerSec: Number(analysis.gainCrossoverFreq.toFixed(2)),
+      gainMarginDb: Number.isFinite(analysis.gainMarginDb)
+        ? Number(analysis.gainMarginDb.toFixed(2))
+        : 'Infinity',
+      phaseMarginDeg: Number.isFinite(analysis.phaseMarginDeg)
+        ? Number(analysis.phaseMarginDeg.toFixed(2))
+        : 'Infinity',
+      gainCrossoverRadPerSec: Number.isFinite(analysis.gainCrossoverFreq)
+        ? Number(analysis.gainCrossoverFreq.toFixed(2))
+        : 0,
       dampingRatio: Number(analysis.dampingRatio.toFixed(3)),
       naturalFreqRadPerSec: Number(analysis.naturalFreq.toFixed(2)),
       closedLoopPoles: analysis.closedLoopPoles.map((p) =>

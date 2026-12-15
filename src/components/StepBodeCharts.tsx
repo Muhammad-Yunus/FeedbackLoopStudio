@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import type { BodePoint, RobustnessEnvelopePoint, StepPoint } from '../types/control';
 
 interface StepPlotProps {
@@ -8,6 +8,7 @@ interface StepPlotProps {
   peakValue: number;
   settlingTime: number;
   maxTime?: number;
+  isStepLike?: boolean;
   showRef?: boolean;
   showControl?: boolean;
   showError?: boolean;
@@ -24,6 +25,7 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   peakValue,
   settlingTime,
   maxTime = 2.5,
+  isStepLike = true,
   showRef = false,
   showControl = false,
   showError = false,
@@ -32,6 +34,7 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   robustnessEnvelope = null,
   hardwareStepData = null,
 }) => {
+  const clipId = useId();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [cursorAIdx, setCursorAIdx] = useState<number | null>(null);
   const [cursorBIdx, setCursorBIdx] = useState<number | null>(null);
@@ -68,13 +71,12 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
 
   const targetRef = stepData.length > 0 ? stepData[stepData.length - 1].r : 1.0;
   const rawMin = Math.min(0, ...allVals);
-  const rawMax = Math.max(1.2, Math.abs(targetRef) * 1.2, peakValue + 0.08, ...allVals);
-  const yMin = rawMin < -0.05 ? Math.floor(rawMin * 10) / 10 : 0;
-  const yMax = Math.max(1.25, Math.ceil(rawMax * 10) / 10);
+  const rawMax = Math.max(0.25, targetRef * 1.15, isStepLike ? peakValue + 0.05 : 0.25, ...allVals);
+  const yMin = rawMin < -0.02 ? Math.floor(rawMin * 10) / 10 : 0;
+  const yMax = Math.max(yMin + 0.5, Math.ceil(rawMax * 10) / 10);
 
   const mapX = (t: number) => padL + (Math.min(maxTime, Math.max(0, t)) / maxTime) * plotW;
-  const mapY = (y: number) =>
-    padT + plotH - ((Math.min(yMax, Math.max(yMin, y)) - yMin) / (yMax - yMin)) * plotH;
+  const mapY = (y: number) => padT + plotH - ((y - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
 
   const pathY = visiblePts
     .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${mapX(p.t).toFixed(1)} ${mapY(p.y).toFixed(1)}`)
@@ -173,7 +175,7 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
     <div className="w-full">
       <div className="flex items-center justify-between mb-0.5 gap-2">
         <span className="text-[10.5px] font-semibold text-[#242424] mx-auto">
-          Step Response
+          {isStepLike ? 'Step Response' : 'Time Response'}
         </span>
         {visibleHw && visibleHw.length > 1 && (
           <span className="text-[9.5px] font-semibold text-[#107C10] whitespace-nowrap">
@@ -200,6 +202,11 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
         onClick={handleClickPlot}
         onMouseLeave={() => setHoverIdx(null)}
       >
+        <defs>
+          <clipPath id={clipId}>
+            <rect x={padL} y={padT} width={plotW} height={plotH} />
+          </clipPath>
+        </defs>
         {yTicks.map((tick) => {
           const py = mapY(tick);
           return (
@@ -277,88 +284,90 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
           Time (s)
         </text>
 
-        {/* Robustness ±20% Uncertainty Envelope */}
-        {pathEnvelope && (
-          <path d={pathEnvelope} fill="#0078D4" fillOpacity="0.14" stroke="none" />
-        )}
+        <g clipPath={`url(#${clipId})`}>
+          {/* Robustness ±20% Uncertainty Envelope */}
+          {pathEnvelope && (
+            <path d={pathEnvelope} fill="#0078D4" fillOpacity="0.14" stroke="none" />
+          )}
 
-        {/* Pinned Baseline Ghost Curve */}
-        {pathBaseline && (
-          <path
-            d={pathBaseline}
-            fill="none"
-            stroke="#8C8C8C"
-            strokeWidth="1.35"
-            strokeDasharray="4 3"
-          />
-        )}
+          {/* Pinned Baseline Ghost Curve */}
+          {pathBaseline && (
+            <path
+              d={pathBaseline}
+              fill="none"
+              stroke="#8C8C8C"
+              strokeWidth="1.35"
+              strokeDasharray="4 3"
+            />
+          )}
 
-        {overshootPct > 1.0 && peakTime <= maxTime && !showControl && (
-          <g>
-            <line
-              x1={peakX}
-              y1={peakYPos}
-              x2={peakX}
-              y2={refY}
-              stroke="#616161"
-              strokeWidth="0.8"
-              strokeDasharray="2 2"
-            />
-            <line
-              x1={Math.min(W - padR - 45, peakX + 12)}
-              y1={peakYPos}
-              x2={Math.min(W - padR - 45, peakX + 12)}
-              y2={refY}
-              stroke="#424242"
-              strokeWidth="0.9"
-            />
-            <text
-              x={Math.min(W - padR - 42, peakX + 16)}
-              y={Math.max(padT + 8, (peakYPos + refY) / 2 + 2)}
-              className="fill-[#242424] text-[7.8px] font-medium"
-            >
-              Overshoot ({overshootPct.toFixed(1)}%)
-            </text>
-          </g>
-        )}
+          {isStepLike && overshootPct > 1.0 && peakTime <= maxTime && !showControl && (
+            <g>
+              <line
+                x1={peakX}
+                y1={peakYPos}
+                x2={peakX}
+                y2={refY}
+                stroke="#616161"
+                strokeWidth="0.8"
+                strokeDasharray="2 2"
+              />
+              <line
+                x1={Math.min(W - padR - 45, peakX + 12)}
+                y1={peakYPos}
+                x2={Math.min(W - padR - 45, peakX + 12)}
+                y2={refY}
+                stroke="#424242"
+                strokeWidth="0.9"
+              />
+              <text
+                x={Math.min(W - padR - 42, peakX + 16)}
+                y={Math.max(padT + 8, Math.min(padT + plotH - 6, (peakYPos + refY) / 2 + 2))}
+                className="fill-[#242424] text-[7.8px] font-medium"
+              >
+                Overshoot ({overshootPct.toFixed(1)}%)
+              </text>
+            </g>
+          )}
 
-        {settlingTime > 0.15 && settlingTime <= maxTime && !showControl && (
-          <g>
-            <line
-              x1={settleX}
-              y1={padT + 6}
-              x2={settleX}
-              y2={padT + plotH}
-              stroke="#616161"
-              strokeWidth="0.8"
-              strokeDasharray="2.5 2.5"
-            />
-            <line
-              x1={padL + 2}
-              y1={padT + plotH - 13}
-              x2={settleX - 2}
-              y2={padT + plotH - 13}
-              stroke="#424242"
-              strokeWidth="0.85"
-            />
-            <text
-              x={(padL + settleX) / 2}
-              y={padT + plotH - 4}
-              textAnchor="middle"
-              className="fill-[#242424] text-[7.8px] font-medium"
-            >
-              Settling time ({settlingTime.toFixed(2)}s)
-            </text>
-          </g>
-        )}
+          {isStepLike && settlingTime > 0.15 && settlingTime <= maxTime && !showControl && (
+            <g>
+              <line
+                x1={settleX}
+                y1={padT + 6}
+                x2={settleX}
+                y2={padT + plotH}
+                stroke="#616161"
+                strokeWidth="0.8"
+                strokeDasharray="2.5 2.5"
+              />
+              <line
+                x1={padL + 2}
+                y1={padT + plotH - 13}
+                x2={settleX - 2}
+                y2={padT + plotH - 13}
+                stroke="#424242"
+                strokeWidth="0.85"
+              />
+              <text
+                x={(padL + settleX) / 2}
+                y={padT + plotH - 4}
+                textAnchor="middle"
+                className="fill-[#242424] text-[7.8px] font-medium"
+              >
+                Settling time ({settlingTime.toFixed(2)}s)
+              </text>
+            </g>
+          )}
 
-        {showRef && <path d={pathRef} fill="none" stroke="#9E9E9E" strokeWidth="1.2" strokeDasharray="4 3" />}
-        {showControl && <path d={pathCtrl} fill="none" stroke="#C42B1C" strokeWidth="1.3" />}
-        {showError && <path d={pathErr} fill="none" stroke="#008272" strokeWidth="1.3" />}
-        <path d={pathY} fill="none" stroke="#0078D4" strokeWidth="1.75" strokeLinejoin="round" />
-        {pathHw && (
-          <path d={pathHw} fill="none" stroke="#107C10" strokeWidth="1.6" strokeLinejoin="round" />
-        )}
+          {showRef && <path d={pathRef} fill="none" stroke="#9E9E9E" strokeWidth="1.2" strokeDasharray="4 3" />}
+          {showControl && <path d={pathCtrl} fill="none" stroke="#C42B1C" strokeWidth="1.3" />}
+          {showError && <path d={pathErr} fill="none" stroke="#008272" strokeWidth="1.3" />}
+          <path d={pathY} fill="none" stroke="#0078D4" strokeWidth="1.75" strokeLinejoin="round" />
+          {pathHw && (
+            <path d={pathHw} fill="none" stroke="#107C10" strokeWidth="1.6" strokeLinejoin="round" />
+          )}
+        </g>
 
         {/* Dual Scope Cursors A & B */}
         {cursorA && (
@@ -497,6 +506,7 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
   gainCrossoverFreq,
   large = false,
 }) => {
+  const clipId = useId();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const W = large ? 540 : 272;
@@ -512,17 +522,23 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
   const logMax = 3;
   const magMin = -100;
   const magMax = 100;
-  const phMin = -300;
-  const phMax = 300;
+
+  const maxAbsPhase = Math.max(
+    180,
+    ...bodeData.map((p) => (Number.isFinite(p.phaseDeg) ? Math.abs(p.phaseDeg) : 0))
+  );
+  const phSpan = Math.max(300, Math.ceil(maxAbsPhase / 150) * 150);
+  const phMin = -phSpan;
+  const phMax = phSpan;
 
   const mapX = (omega: number) => {
     const lw = Math.log10(Math.max(0.1, Math.min(1000, omega)));
     return padL + ((lw - logMin) / (logMax - logMin)) * plotW;
   };
   const mapMagY = (db: number) =>
-    padT + plotH - ((Math.max(magMin, Math.min(magMax, db)) - magMin) / (magMax - magMin)) * plotH;
+    padT + plotH - ((db - magMin) / (magMax - magMin)) * plotH;
   const mapPhY = (deg: number) =>
-    padT + plotH - ((Math.max(phMin, Math.min(phMax, deg)) - phMin) / (phMax - phMin)) * plotH;
+    padT + plotH - ((deg - phMin) / (phMax - phMin)) * plotH;
 
   const magPath = bodeData
     .map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.omega).toFixed(1)} ${mapMagY(p.magDb).toFixed(1)}`)
@@ -533,7 +549,7 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
     .join(' ');
 
   const magTicks = [-100, -50, 0, 50, 100];
-  const phTicks = [-300, -150, 0, 150, 300];
+  const phTicks = [-phSpan, -phSpan / 2, 0, phSpan / 2, phSpan];
   const freqTicks = [0.1, 1, 10, 100, 1000];
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -549,8 +565,9 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
   };
 
   const hovered = hoverIdx !== null ? bodeData[hoverIdx] : null;
-  const gcX = gainCrossoverFreq > 0 ? mapX(gainCrossoverFreq) : padL + plotW * 0.45;
-  const gcPhY = mapPhY(-180 + phaseMarginDeg);
+  const hasRealGainCrossover = gainCrossoverFreq > 0 && Number.isFinite(phaseMarginDeg);
+  const gcX = hasRealGainCrossover ? mapX(gainCrossoverFreq) : 0;
+  const gcPhY = hasRealGainCrossover ? mapPhY(-180 + phaseMarginDeg) : 0;
 
   return (
     <div className="w-full">
@@ -563,6 +580,11 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
         onMouseMove={handleMouseMove}
         onMouseLeave={() => setHoverIdx(null)}
       >
+        <defs>
+          <clipPath id={clipId}>
+            <rect x={padL} y={padT} width={plotW} height={plotH} />
+          </clipPath>
+        </defs>
         {magTicks.map((tick, idx) => {
           const py = mapMagY(tick);
           return (
@@ -590,7 +612,7 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
                 textAnchor="start"
                 className="fill-[#616161] text-[7.8px] tabular-nums"
               >
-                {phTicks[idx]}
+                {Math.round(phTicks[idx])}
               </text>
             </g>
           );
@@ -650,32 +672,47 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
           Frequency (rad/s)
         </text>
 
-        <path d={magPath} fill="none" stroke="#0078D4" strokeWidth="1.7" />
-        <path d={phasePath} fill="none" stroke="#008272" strokeWidth="1.5" />
+        <g clipPath={`url(#${clipId})`}>
+          <path d={magPath} fill="none" stroke="#0078D4" strokeWidth="1.7" />
+          <path d={phasePath} fill="none" stroke="#008272" strokeWidth="1.5" />
 
-        <g>
-          <line
-            x1={gcX}
-            y1={mapMagY(0)}
-            x2={gcX}
-            y2={mapPhY(-180)}
-            stroke="#0078D4"
-            strokeWidth="0.85"
-            strokeDasharray="2.5 2.5"
-          />
-          <circle cx={gcX} cy={gcPhY} r="2.6" fill="#008272" stroke="#FFFFFF" strokeWidth="0.8" />
-          <text
-            x={Math.min(W - padR - 38, gcX + 6)}
-            y={Math.min(padT + plotH - 6, gcPhY + 15)}
-            stroke="#FFFFFF"
-            strokeWidth="3"
-            paintOrder="stroke"
-            className="fill-[#0078D4] text-[8.5px] font-semibold tabular-nums"
-          >
-            {phaseMarginDeg >= 0 ? '+' : ''}
-            {Math.round(phaseMarginDeg)}°
-          </text>
+          {hasRealGainCrossover && (
+            <g>
+              <line
+                x1={gcX}
+                y1={mapMagY(0)}
+                x2={gcX}
+                y2={mapPhY(-180)}
+                stroke="#0078D4"
+                strokeWidth="0.85"
+                strokeDasharray="2.5 2.5"
+              />
+              <circle cx={gcX} cy={gcPhY} r="2.6" fill="#008272" stroke="#FFFFFF" strokeWidth="0.8" />
+              <text
+                x={Math.min(W - padR - 38, gcX + 6)}
+                y={Math.min(padT + plotH - 6, Math.max(padT + 10, gcPhY + 15))}
+                stroke="#FFFFFF"
+                strokeWidth="3"
+                paintOrder="stroke"
+                className="fill-[#0078D4] text-[8.5px] font-semibold tabular-nums"
+              >
+                {phaseMarginDeg >= 0 ? '+' : ''}
+                {Math.round(phaseMarginDeg)}°
+              </text>
+            </g>
+          )}
         </g>
+
+        {!hasRealGainCrossover && (
+          <text
+            x={W - padR - 4}
+            y={padT + 11}
+            textAnchor="end"
+            className="fill-[#616161] text-[7.8px] font-mono-code"
+          >
+            No 0dB crossing (PM=∞°)
+          </text>
+        )}
 
         {hovered && (
           <g>

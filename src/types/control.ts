@@ -263,6 +263,7 @@ export interface CompiledLoopSummary {
   effectivePlantNum: number[];
   effectivePlantDen: number[];
   effectiveSensorGain: number;
+  isStepLike: boolean;
   solveTimeMs: number;
   stepCount: number;
 }

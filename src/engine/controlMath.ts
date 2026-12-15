@@ -440,24 +440,49 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       return { num: [p.gain ?? 1.2], den: [1], isNonlinear: false };
 
     case 'smith_predictor': {
-      // Primary PI/PID action for open-loop symbolic view
+      // Exact Smith Predictor compensator: C_eff(s) = C(s) / (1 + C(s)*Gm(s)*(1 - e^(-td*s)))
+      // Using 1st-order Padé for (1 - e^(-td*s)) ≈ td*s / (0.5*td*s + 1) so origin pole s cancels cleanly.
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
+      const kd = p.kd ?? 0.0;
+      const k = p.gain ?? 1.0;
+      const tau = Math.max(0.01, p.tau ?? 0.45);
+      const td = Math.max(0, p.delayTau ?? 0.08);
+      const cNum = trimLeadingZeros([kd, kp, ki]);
+      if (td < 1e-4) {
+        return {
+          num: cNum,
+          den: [1, 0],
+          isNonlinear: true,
+        };
+      }
+      const gmDen = [tau, 1];
+      const pade1Den = [0.5 * td, 1];
+      const modelLoopDen = polyMul(gmDen, pade1Den);
+      const feedbackCorr = polyScale(cNum, k * td);
+      const effInnerDen = polyAdd(modelLoopDen, feedbackCorr);
       return {
-        num: trimLeadingZeros([kp, ki]),
-        den: [1, 0],
+        num: trimLeadingZeros(polyMul(cNum, modelLoopDen)),
+        den: trimLeadingZeros(polyMul([1, 0], effInnerDen)),
         isNonlinear: true,
       };
     }
 
     case 'lqr': {
-      // LQR state-feedback + integral action synthesized from Q/R weights
+      // LQR state-feedback + integral action synthesized via Continuous Algebraic Riccati Equation
       const q = Math.max(0.1, p.lqrQ ?? 10);
       const r = Math.max(0.01, p.lqrR ?? 1);
-      const scale = Math.sqrt(q / r);
-      const kp = p.kp ?? Number((2.2 * scale).toFixed(2));
-      const kd = p.kd ?? Number((0.75 * scale).toFixed(2));
-      const ki = p.ki ?? Number((0.9 * scale).toFixed(2));
+      if (p.kp !== undefined && p.ki !== undefined && p.kd !== undefined) {
+        return {
+          num: trimLeadingZeros([p.kd, p.kp, p.ki]),
+          den: [1, 0],
+          isNonlinear: false,
+        };
+      }
+      const gains = solveLqrServoGains([1], [1, 2, 4], q, r);
+      const kp = p.kp ?? gains.kp;
+      const kd = p.kd ?? gains.kd;
+      const ki = p.ki ?? gains.ki;
       return {
         num: trimLeadingZeros([kd, kp, ki]),
         den: [1, 0],
@@ -574,6 +599,324 @@ export function discretizePidTustin(kp: number, ki: number, kd: number, ts = 0.0
   };
 }
 
+export function formatMarginDb(gmDb: number): string {
+  if (!Number.isFinite(gmDb)) return '∞ dB';
+  return `${gmDb.toFixed(1)} dB`;
+}
+
+export function formatPhaseMargin(pmDeg: number, includeSign = true): string {
+  if (!Number.isFinite(pmDeg)) return '∞°';
+  const sign = includeSign && pmDeg >= 0 ? '+' : '';
+  return `${sign}${pmDeg.toFixed(1)}°`;
+}
+
+export function computeNyquistCriteria(
+  openLoopDen: number[],
+  closedLoopPoles: ComplexNumber[]
+): { P: number; Z: number; N: number } {
+  const openLoopPoles = findPolyRoots(trimLeadingZeros(openLoopDen));
+  const P = openLoopPoles.filter((p) => p.re > 1e-5).length;
+  const Z = closedLoopPoles.filter((p) => p.re > 1e-5).length;
+  // Cauchy Argument Principle: N_cw = Z - P (clockwise encirclements of (-1, 0))
+  return { P, Z, N: Z - P };
+}
+
+/**
+ * Invert an n x n real matrix via Gauss-Jordan elimination with partial pivoting
+ */
+function invertRealMatrix(mat: number[][]): number[][] | null {
+  const n = mat.length;
+  const aug = mat.map((row, i) => [
+    ...row,
+    ...Array.from({ length: n }, (__, j) => (i === j ? 1 : 0)),
+  ]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(aug[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(aug[r][col]) > maxVal) {
+        maxVal = Math.abs(aug[r][col]);
+        pivotRow = r;
+      }
+    }
+    if (maxVal < 1e-13) return null;
+    if (pivotRow !== col) {
+      const tmp = aug[col];
+      aug[col] = aug[pivotRow];
+      aug[pivotRow] = tmp;
+    }
+    const piv = aug[col][col];
+    for (let c = 0; c < 2 * n; c++) aug[col][c] /= piv;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = aug[r][col];
+      if (Math.abs(f) < 1e-16) continue;
+      for (let c = 0; c < 2 * n; c++) {
+        aug[r][c] -= f * aug[col][c];
+      }
+    }
+  }
+  return aug.map((row) => row.slice(n));
+}
+
+function solveRealLinearSystem(A: number[][], B: number[][]): number[][] | null {
+  const Ainv = invertRealMatrix(A);
+  if (!Ainv) return null;
+  const n = A.length;
+  const m = B[0]?.length ?? 0;
+  const out = Array.from({ length: n }, () => new Array(m).fill(0));
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < m; j++) {
+      let s = 0;
+      for (let k = 0; k < n; k++) s += Ainv[i][k] * B[k][j];
+      out[i][j] = s;
+    }
+  }
+  return out;
+}
+
+function frobeniusNorm(mat: number[][]): number {
+  let s = 0;
+  for (const row of mat) {
+    for (const v of row) s += v * v;
+  }
+  return Math.sqrt(s);
+}
+
+/**
+ * Solve Continuous Algebraic Riccati Equation:
+ *   A^T P + P A - P B R^-1 B^T P + Q = 0
+ * via Byers-scaled Matrix Sign Function iteration on the 2n x 2n Hamiltonian matrix.
+ */
+export function solveCARE(
+  A: number[][],
+  B: number[][],
+  Q: number[][],
+  R: number[][]
+): { P: number[][]; K: number[][] } | null {
+  const n = A.length;
+  const Rinv = invertRealMatrix(R);
+  if (!Rinv) return null;
+
+  // G = B * R^-1 * B^T (n x n)
+  const m = B[0]?.length ?? 1;
+  const BRinv = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: m }, (__, j) => {
+      let s = 0;
+      for (let k = 0; k < m; k++) s += B[i][k] * Rinv[k][j];
+      return s;
+    })
+  );
+  const G = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => {
+      let s = 0;
+      for (let k = 0; k < m; k++) s += BRinv[i][k] * B[j][k];
+      return s;
+    })
+  );
+
+  // Hamiltonian H = [[A, -G], [-Q, -A^T]]
+  const n2 = 2 * n;
+  let Z = Array.from({ length: n2 }, (_, i) =>
+    Array.from({ length: n2 }, (__, j) => {
+      if (i < n && j < n) return A[i][j];
+      if (i < n && j >= n) return -G[i][j - n];
+      if (i >= n && j < n) return -Q[i - n][j];
+      return -A[j - n][i - n];
+    })
+  );
+
+  for (let iter = 0; iter < 50; iter++) {
+    const Zinv = invertRealMatrix(Z);
+    if (!Zinv) return null;
+    const normZ = frobeniusNorm(Z);
+    const normInv = frobeniusNorm(Zinv);
+    const c = Math.sqrt(Math.max(1e-12, normInv) / Math.max(1e-12, normZ));
+
+    let diffSq = 0;
+    let nextNormSq = 0;
+    const Znext = Array.from({ length: n2 }, (_, i) =>
+      Array.from({ length: n2 }, (__, j) => {
+        const val = 0.5 * (c * Z[i][j] + (1 / c) * Zinv[i][j]);
+        const d = val - Z[i][j];
+        diffSq += d * d;
+        nextNormSq += val * val;
+        return val;
+      })
+    );
+    Z = Znext;
+    if (Math.sqrt(diffSq) < 1e-11 * Math.max(1, Math.sqrt(nextNormSq))) break;
+  }
+
+  // Stable invariant subspace satisfies (Z + I) * [I; P] = 0
+  // Solve M * P = Y via normal equations (M^T M) P = M^T Y
+  const M: number[][] = Array.from({ length: n2 }, (_, i) =>
+    Array.from({ length: n }, (__, j) =>
+      i < n ? Z[i][n + j] : Z[i][n + j] + (i - n === j ? 1 : 0)
+    )
+  );
+  const Y: number[][] = Array.from({ length: n2 }, (_, i) =>
+    Array.from({ length: n }, (__, j) =>
+      i < n ? -(Z[i][j] + (i === j ? 1 : 0)) : -Z[i][j]
+    )
+  );
+
+  const MtM = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => {
+      let s = 0;
+      for (let r = 0; r < n2; r++) s += M[r][i] * M[r][j];
+      return s;
+    })
+  );
+  const MtY = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => {
+      let s = 0;
+      for (let r = 0; r < n2; r++) s += M[r][i] * Y[r][j];
+      return s;
+    })
+  );
+
+  const Psol = solveRealLinearSystem(MtM, MtY);
+  if (!Psol) return null;
+
+  // Enforce symmetry P = 0.5 * (P + P^T)
+  const P = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => 0.5 * (Psol[i][j] + Psol[j][i]))
+  );
+
+  // Optimal gain K = R^-1 * B^T * P (m x n)
+  const K = Array.from({ length: m }, (_, i) =>
+    Array.from({ length: n }, (__, j) => {
+      let s = 0;
+      for (let r = 0; r < n; r++) {
+        for (let k = 0; k < m; k++) {
+          s += Rinv[i][k] * B[r][k] * P[r][j];
+        }
+      }
+      return s;
+    })
+  );
+
+  return { P, K };
+}
+
+/**
+ * Synthesize integral-augmented LQR servo gains { kp, ki, kd } directly from a plant's
+ * transfer function G(s) = plantNum(s) / plantDen(s) and weights (Q, R) by solving the CARE.
+ */
+export function solveLqrServoGains(
+  plantNumRaw: number[],
+  plantDenRaw: number[],
+  qWeight: number,
+  rWeight: number
+): { kp: number; ki: number; kd: number } {
+  const q = Math.max(0.05, qWeight);
+  const r = Math.max(0.005, rWeight);
+  const den = trimLeadingZeros(plantDenRaw);
+  const num = trimLeadingZeros(plantNumRaw);
+  const lead = Math.abs(den[0]) > 1e-12 ? den[0] : 1;
+  const aNorm = den.map((v) => v / lead);
+  const bNorm = num.map((v) => v / lead);
+  const order = Math.max(0, aNorm.length - 1);
+
+  if (order === 0) {
+    const kPlant = Math.abs(bNorm[0] ?? 1) > 1e-6 ? bNorm[0] : 1;
+    // Integral servo on static plant y = k*u: z_dot = -y = -k*u
+    const care0 = solveCARE([[0]], [[-kPlant]], [[q]], [[r]]);
+    const ki = care0 ? Math.abs(care0.K[0][0]) : Math.sqrt(q / r);
+    return { kp: 0, ki: Number(ki.toFixed(2)), kd: 0 };
+  }
+
+  if (order === 1) {
+    // G(s) = b0 / (s + a0) -> [y, z_int] where z_int_dot = -y
+    const a0 = aNorm[1];
+    const b0 = Math.abs(bNorm[bNorm.length - 1]) > 1e-6 ? bNorm[bNorm.length - 1] : 1;
+    const A = [
+      [-a0, 0],
+      [-1, 0],
+    ];
+    const B = [[b0], [0]];
+    const Q = [
+      [q, 0],
+      [0, 0.25 * q],
+    ];
+    const care1 = solveCARE(A, B, Q, [[r]]);
+    if (care1) {
+      return {
+        kp: Number(care1.K[0][0].toFixed(2)),
+        ki: Number(Math.abs(care1.K[0][1]).toFixed(2)),
+        kd: 0,
+      };
+    }
+  }
+
+  // Order >= 2: map dominant 2nd-order dynamics if higher-order (preserving low-freq a2,a1,a0)
+  let a1 = aNorm[aNorm.length - 2];
+  let a0 = aNorm[aNorm.length - 1];
+  let b1 = bNorm.length >= 2 ? bNorm[bNorm.length - 2] : 0;
+  let b0 = bNorm[bNorm.length - 1];
+  if (order > 2) {
+    const a2 = Math.abs(aNorm[aNorm.length - 3]) > 1e-9 ? aNorm[aNorm.length - 3] : 1;
+    a1 /= a2;
+    a0 /= a2;
+    b1 /= a2;
+    b0 /= a2;
+  }
+
+  if (Math.abs(b1) < 1e-8 && Math.abs(b0) > 1e-8) {
+    // Exact physical output state x = [y, y_dot, z_int]^T, z_int_dot = -y
+    const A = [
+      [0, 1, 0],
+      [-a0, -a1, 0],
+      [-1, 0, 0],
+    ];
+    const B = [[0], [b0], [0]];
+    const Q = [
+      [q, 0, 0],
+      [0, 0.1 * q, 0],
+      [0, 0, 0.25 * q],
+    ];
+    const care2 = solveCARE(A, B, Q, [[r]]);
+    if (care2) {
+      return {
+        kp: Number(care2.K[0][0].toFixed(2)),
+        kd: Number(care2.K[0][1].toFixed(2)),
+        ki: Number(Math.abs(care2.K[0][2]).toFixed(2)),
+      };
+    }
+  } else {
+    // General 2nd-order controllable canonical form with numerator zero (b1*s + b0)
+    const A = [
+      [0, 1, 0],
+      [-a0, -a1, 0],
+      [-b0, -b1, 0],
+    ];
+    const B = [[0], [1], [0]];
+    const cy = [b0, b1, 0];
+    const cyd = [-b1 * a0, b0 - b1 * a1, 0];
+    const Q = Array.from({ length: 3 }, (_, i) =>
+      Array.from({ length: 3 }, (__, j) => {
+        let val = q * cy[i] * cy[j] + 0.1 * q * cyd[i] * cyd[j];
+        if (i === j && i < 2) val += 1e-5;
+        if (i === 2 && j === 2) val += 0.25 * q;
+        return val;
+      })
+    );
+    const careGen = solveCARE(A, B, Q, [[r]]);
+    if (careGen) {
+      const gainScale = Math.abs(b0) > 1e-6 ? b0 : Math.abs(b1) > 1e-6 ? b1 : 1;
+      return {
+        kp: Number((careGen.K[0][0] / gainScale).toFixed(2)),
+        kd: Number((careGen.K[0][1] / gainScale).toFixed(2)),
+        ki: Number(Math.abs(careGen.K[0][2]).toFixed(2)),
+      };
+    }
+  }
+
+  return { kp: 1.0, ki: 0.5, kd: 0.2 };
+}
+
 export function extractBodeAndMargins(
   samples: { omega: number; L: ComplexNumber }[],
   originPoles = 0
@@ -621,42 +964,83 @@ export function extractBodeAndMargins(
     });
   }
 
-  let gainCrossoverFreq = 0;
-  let phaseMarginDeg = 90;
-  let foundGC = false;
+  const interpLogOmega = (w0: number, w1: number, frac: number) =>
+    Math.pow(10, Math.log10(w0) + frac * (Math.log10(w1) - Math.log10(w0)));
+
+  // Collect ALL 0 dB Gain Crossovers using log-frequency interpolation
+  const gcCrossings: { omega: number; pm: number }[] = [];
   for (let i = 1; i < bodeData.length; i++) {
     const p0 = bodeData[i - 1];
     const p1 = bodeData[i];
-    if ((p0.magDb >= 0 && p1.magDb <= 0) || (p0.magDb <= 0 && p1.magDb >= 0)) {
-      const frac = Math.abs(p0.magDb) / (Math.abs(p0.magDb - p1.magDb) + 1e-9);
-      gainCrossoverFreq = p0.omega + frac * (p1.omega - p0.omega);
+    const crossesZero =
+      (p0.magDb > 0 && p1.magDb <= 0) ||
+      (p0.magDb < 0 && p1.magDb >= 0) ||
+      (i === 1 && Math.abs(p0.magDb) < 1e-9);
+    if (crossesZero) {
+      const denom = Math.abs(p0.magDb - p1.magDb);
+      const frac = denom > 1e-12 ? Math.abs(p0.magDb) / denom : 0;
+      const w = interpLogOmega(p0.omega, p1.omega, frac);
       const phaseAtGC = p0.phaseDeg + frac * (p1.phaseDeg - p0.phaseDeg);
-      phaseMarginDeg = 180 + phaseAtGC;
-      foundGC = true;
-      break;
+      // Wrap excess 360 multiples if odd-multiple stabilization (e.g., -270 -> -150)
+      let pm = 180 + phaseAtGC;
+      if (pm < -360) {
+        pm = ((pm % 360) + 540) % 360 - 180;
+      }
+      gcCrossings.push({ omega: w, pm });
     }
   }
-  if (!foundGC) {
-    phaseMarginDeg = bodeData[0]?.magDb < 0 ? 90 : 45;
+
+  let gainCrossoverFreq = 0;
+  let phaseMarginDeg = Infinity;
+  if (gcCrossings.length > 0) {
+    // Select critical (minimum) phase margin among all gain crossovers
+    const critical = gcCrossings.reduce((best, cur) => (cur.pm < best.pm ? cur : best));
+    gainCrossoverFreq = critical.omega;
+    phaseMarginDeg = critical.pm;
+  }
+
+  // Collect ALL -180° (or odd 180° negative-real-axis) Phase Crossovers
+  const pcCrossings: { omega: number; gmDb: number }[] = [];
+  for (let i = 1; i < bodeData.length; i++) {
+    const p0 = bodeData[i - 1];
+    const p1 = bodeData[i];
+    // Detect exact odd multiple of 180 deg crossing in unwrapped phase
+    const minPh = Math.min(p0.phaseDeg, p1.phaseDeg);
+    const maxPh = Math.max(p0.phaseDeg, p1.phaseDeg);
+    const kStart = Math.ceil((minPh + 180) / 360);
+    const kEnd = Math.floor((maxPh + 180) / 360);
+    let matchedTarget: number | null = null;
+    for (let k = kStart; k <= kEnd; k++) {
+      const target = -180 + 360 * k;
+      if (
+        (p0.phaseDeg > target && p1.phaseDeg <= target) ||
+        (p0.phaseDeg < target && p1.phaseDeg >= target) ||
+        (i === 1 && Math.abs(p0.phaseDeg - target) < 1e-6)
+      ) {
+        matchedTarget = target;
+        break;
+      }
+    }
+    if (matchedTarget !== null) {
+      const denom = Math.abs(p0.phaseDeg - p1.phaseDeg);
+      const frac = denom > 1e-12 ? Math.abs(p0.phaseDeg - matchedTarget) / denom : 0;
+      const w = interpLogOmega(p0.omega, p1.omega, frac);
+      const magAtPC = p0.magDb + frac * (p1.magDb - p0.magDb);
+      pcCrossings.push({ omega: w, gmDb: -magAtPC });
+    }
   }
 
   let phaseCrossoverFreq = Infinity;
   let gainMarginDb = Infinity;
-  for (let i = 1; i < bodeData.length; i++) {
-    const p0 = bodeData[i - 1];
-    const p1 = bodeData[i];
-    if ((p0.phaseDeg >= -180 && p1.phaseDeg <= -180) || (p0.phaseDeg <= -180 && p1.phaseDeg >= -180)) {
-      const frac = Math.abs(p0.phaseDeg + 180) / (Math.abs(p0.phaseDeg - p1.phaseDeg) + 1e-9);
-      phaseCrossoverFreq = p0.omega + frac * (p1.omega - p0.omega);
-      const magAtPC = p0.magDb + frac * (p1.magDb - p0.magDb);
-      gainMarginDb = -magAtPC;
-      break;
-    }
+  if (pcCrossings.length > 0) {
+    const critical = pcCrossings.reduce((best, cur) => (cur.gmDb < best.gmDb ? cur : best));
+    phaseCrossoverFreq = critical.omega;
+    gainMarginDb = critical.gmDb;
   }
 
   return {
     bodeData,
-    gainMarginDb: Number.isFinite(gainMarginDb) ? gainMarginDb : 40.0,
+    gainMarginDb,
     phaseMarginDeg,
     gainCrossoverFreq,
     phaseCrossoverFreq,

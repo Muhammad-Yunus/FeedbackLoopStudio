@@ -6,7 +6,7 @@ import {
   PinOff16Regular,
 } from '@fluentui/react-icons';
 import { BodePlotChart, StepResponseChart } from './StepBodeCharts';
-import type { RobustnessSweepResult, StabilityAnalysis, StepPoint } from '../types/control';
+import type { HilMode, RobustnessSweepResult, StabilityAnalysis, StepPoint } from '../types/control';
 
 interface RightInspectorPanelProps {
   analysis: StabilityAnalysis;
@@ -27,6 +27,7 @@ interface RightInspectorPanelProps {
   showCopilotCard: boolean;
   onCloseCopilotCard: () => void;
   aiRecommendationText: string;
+  hilMode?: HilMode;
   hilTelemetry: {
     adcVolts: number;
     pwmPct: number;
@@ -105,6 +106,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   showCopilotCard,
   onCloseCopilotCard,
   aiRecommendationText,
+  hilMode = 'simulated',
   hilTelemetry,
 }) => {
   const deltaOs = baselineAnalysis
@@ -168,6 +170,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             peakValue={analysis.peakValue}
             settlingTime={analysis.settlingTime}
             maxTime={simTime}
+            isStepLike={analysis.compiled.isStepLike}
             baselineStepData={baselineAnalysis?.stepData ?? null}
             robustnessEnvelope={robustnessResult?.envelope ?? null}
             hardwareStepData={hardwareStepData}
@@ -265,7 +268,11 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
           {/* Footer Telemetry Box */}
           <div className="bg-[#F8F8F8] border border-[#EAEAEA] rounded-[6px] px-2.5 py-2 text-[10.5px] leading-[1.4] text-[#242424] tabular-nums">
-            <div className="font-semibold">HIL Telemetry:</div>
+            <div className="font-semibold">
+              {hilMode === 'physical'
+                ? 'HIL Telemetry (Physical USB-CDC):'
+                : 'HIL Telemetry (Host Sim):'}
+            </div>
             <div className="font-mono-code text-[#424242] mt-0.5">
               STM32 ADC read: {hilTelemetry.adcVolts.toFixed(2)}V | PWM:{' '}
               {Math.round(hilTelemetry.pwmPct)}% | Jitter: &lt;{Math.round(hilTelemetry.jitterUs)}µs

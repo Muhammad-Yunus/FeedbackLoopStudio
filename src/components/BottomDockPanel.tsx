@@ -12,7 +12,12 @@ import {
   Checkmark16Regular,
   ArrowDownload16Regular,
 } from '@fluentui/react-icons';
-import { formatPoly } from '../engine/controlMath';
+import {
+  computeNyquistCriteria,
+  formatMarginDb,
+  formatPhaseMargin,
+  formatPoly,
+} from '../engine/controlMath';
 import type {
   BottomTabId,
   ConsoleLogEntry,
@@ -360,63 +365,80 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
             </div>
           )}
 
-          {activeTab === 'stability' && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11.5px] tabular-nums">
-              {[
-                {
-                  label: 'Overshoot (%OS)',
-                  value: `${analysis.overshootPct.toFixed(2)}%`,
-                  note: analysis.overshootPct <= 5 ? 'Meets <5% target' : 'Exceeds 5% target',
-                },
-                {
-                  label: 'Settling Time (2%)',
-                  value: `${analysis.settlingTime.toFixed(2)} s`,
-                  note: `Peak @ ${analysis.peakTime.toFixed(2)} s`,
-                },
-                {
-                  label: 'Phase Margin',
-                  value: `${analysis.phaseMarginDeg >= 0 ? '+' : ''}${analysis.phaseMarginDeg.toFixed(1)}°`,
-                  note: `ωgc = ${analysis.gainCrossoverFreq.toFixed(2)} rad/s`,
-                },
-                {
-                  label: 'Gain Margin',
-                  value: `${analysis.gainMarginDb.toFixed(1)} dB`,
-                  note: analysis.isStable ? 'BIBO Stable' : 'Unstable',
-                },
-                {
-                  label: 'Rise Time (10–90%)',
-                  value: `${analysis.riseTime.toFixed(3)} s`,
-                  note: `Steady-State Err: ${analysis.steadyStateError.toFixed(4)}`,
-                },
-                {
-                  label: 'Damping Ratio (ζ)',
-                  value: analysis.dampingRatio.toFixed(3),
-                  note: `ωn = ${analysis.naturalFreq.toFixed(2)} rad/s`,
-                },
-                {
-                  label: 'Closed-Loop Order',
-                  value: `${Math.max(0, analysis.closedLoopDen.length - 1)} Order`,
-                  note: `${analysis.closedLoopZeros.length} zeros, ${analysis.closedLoopPoles.length} poles`,
-                },
-                {
-                  label: 'Nyquist Status',
-                  value: analysis.isStable ? 'No (-1,0) Encirclements' : 'Encircles (-1,0)',
-                  note: `Peak Value: ${analysis.peakValue.toFixed(3)}`,
-                },
-              ].map((m) => (
-                <div
-                  key={m.label}
-                  className="border border-[#E0E0E0] rounded-[6px] px-2.5 py-2 bg-[#FAFAFA]"
-                >
-                  <div className="text-[#616161] text-[10.5px]">{m.label}</div>
-                  <div className="font-mono-code font-semibold text-[#242424] text-[13px] mt-0.5">
-                    {m.value}
+          {activeTab === 'stability' && (() => {
+            const nyq = computeNyquistCriteria(analysis.openLoopDen, analysis.closedLoopPoles);
+            const nyqLabel =
+              nyq.N === 0
+                ? '0 (-1,0) Encirclements'
+                : nyq.N > 0
+                  ? `${nyq.N} CW (-1,0) Encirclement${nyq.N > 1 ? 's' : ''}`
+                  : `${Math.abs(nyq.N)} CCW (-1,0) Encirclement${Math.abs(nyq.N) > 1 ? 's' : ''}`;
+            const isStep = analysis.compiled.isStepLike;
+            return (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11.5px] tabular-nums">
+                {[
+                  {
+                    label: 'Overshoot (%OS)',
+                    value: isStep ? `${analysis.overshootPct.toFixed(2)}%` : 'N/A (Non-step)',
+                    note: isStep
+                      ? analysis.overshootPct <= 5
+                        ? 'Meets <5% target'
+                        : 'Exceeds 5% target'
+                      : `Peak: ${analysis.peakValue.toFixed(3)}`,
+                  },
+                  {
+                    label: 'Settling Time (2%)',
+                    value: isStep || analysis.settlingTime > 0 ? `${analysis.settlingTime.toFixed(2)} s` : 'Periodic / Sweep',
+                    note: `Peak @ ${analysis.peakTime.toFixed(2)} s`,
+                  },
+                  {
+                    label: 'Phase Margin',
+                    value: formatPhaseMargin(analysis.phaseMarginDeg),
+                    note:
+                      analysis.gainCrossoverFreq > 0
+                        ? `ωgc = ${analysis.gainCrossoverFreq.toFixed(2)} rad/s`
+                        : 'No 0 dB crossover',
+                  },
+                  {
+                    label: 'Gain Margin',
+                    value: formatMarginDb(analysis.gainMarginDb),
+                    note: analysis.isStable ? 'BIBO Stable' : 'Unstable',
+                  },
+                  {
+                    label: 'Rise Time (10–90%)',
+                    value: isStep ? `${analysis.riseTime.toFixed(3)} s` : 'N/A',
+                    note: `Final Error: ${analysis.steadyStateError.toFixed(4)}`,
+                  },
+                  {
+                    label: 'Damping Ratio (ζ)',
+                    value: analysis.dampingRatio.toFixed(3),
+                    note: `ωn = ${analysis.naturalFreq.toFixed(2)} rad/s`,
+                  },
+                  {
+                    label: 'Closed-Loop Order',
+                    value: `${Math.max(0, analysis.closedLoopDen.length - 1)} Order`,
+                    note: `${analysis.closedLoopZeros.length} zeros, ${analysis.closedLoopPoles.length} poles`,
+                  },
+                  {
+                    label: 'Nyquist (Z = N + P)',
+                    value: nyqLabel,
+                    note: `P=${nyq.P} OL RHP, Z=${nyq.Z} CL RHP`,
+                  },
+                ].map((m) => (
+                  <div
+                    key={m.label}
+                    className="border border-[#E0E0E0] rounded-[6px] px-2.5 py-2 bg-[#FAFAFA]"
+                  >
+                    <div className="text-[#616161] text-[10.5px]">{m.label}</div>
+                    <div className="font-mono-code font-semibold text-[#242424] text-[13px] mt-0.5">
+                      {m.value}
+                    </div>
+                    <div className="text-[10px] text-[#616161] mt-0.5">{m.note}</div>
                   </div>
-                  <div className="text-[10px] text-[#616161] mt-0.5">{m.note}</div>
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            );
+          })()}
 
           {activeTab === 'codegen' && (
             <div className="flex flex-col h-full">

@@ -265,6 +265,7 @@ export const ExpandedPlotsModal: React.FC<{
               peakValue={analysis.peakValue}
               settlingTime={analysis.settlingTime}
               maxTime={simTime}
+              isStepLike={analysis.compiled.isStepLike}
               showRef={showRef}
               showControl={showControl}
               showError={showError}

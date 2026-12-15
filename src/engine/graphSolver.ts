@@ -14,6 +14,7 @@ import {
   polyScale,
   polySub,
   solveComplexLinearSystem,
+  solveLqrServoGains,
   trimLeadingZeros,
 } from './controlMath';
 import { SOURCE_KINDS, SINK_KINDS } from '../data/defaultDiagram';
@@ -51,17 +52,20 @@ function buildCanonicalSS(numRaw: number[], denRaw: number[]): CanonicalStateSpa
       order: 0,
       aCoeffs: [],
       cTilde: [],
-      D: bNormRaw[0] ?? 1,
+      D: bNormRaw[bNormRaw.length - 1] ?? 1,
       state: [],
     };
   }
 
+  // Clamp improper numerator (deg num > deg den) to highest proper realizable degree
+  const clippedNum =
+    bNormRaw.length > aNorm.length
+      ? bNormRaw.slice(bNormRaw.length - aNorm.length)
+      : bNormRaw;
   const bNorm = new Array(aNorm.length).fill(0);
-  const offset = aNorm.length - bNormRaw.length;
-  for (let i = 0; i < bNormRaw.length; i++) {
-    if (offset + i >= 0) {
-      bNorm[offset + i] = bNormRaw[i];
-    }
+  const offset = aNorm.length - clippedNum.length;
+  for (let i = 0; i < clippedNum.length; i++) {
+    bNorm[offset + i] = clippedNum[i];
   }
 
   const D = bNorm[0];
@@ -212,9 +216,80 @@ interface BlockRuntime {
   lastSampleTime: number;
   delayBuffer: number[];
   delayWriteIdx: number;
+  lqrGains?: { kp: number; ki: number; kd: number };
 }
 
-function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
+function resolveControllerGains(
+  block: DiagramBlock,
+  plantTf?: { num: number[]; den: number[] }
+): { kp: number; ki: number; kd: number } {
+  const p = block.params;
+  if (block.kind === 'pi_controller') {
+    return { kp: p.kp ?? 2.5, ki: p.ki ?? 1.8, kd: 0 };
+  }
+  if (block.kind === 'pd_controller') {
+    return { kp: p.kp ?? 4.0, ki: 0, kd: p.kd ?? 1.2 };
+  }
+  if (block.kind === 'lqr') {
+    if (p.kp !== undefined && p.ki !== undefined && p.kd !== undefined) {
+      return { kp: p.kp, ki: p.ki, kd: p.kd };
+    }
+    const q = Math.max(0.1, p.lqrQ ?? 10);
+    const r = Math.max(0.01, p.lqrR ?? 1);
+    const care = solveLqrServoGains(
+      plantTf?.num ?? [1],
+      plantTf?.den ?? [1, 2, 4],
+      q,
+      r
+    );
+    return {
+      kp: p.kp ?? care.kp,
+      ki: p.ki ?? care.ki,
+      kd: p.kd ?? care.kd,
+    };
+  }
+  return { kp: p.kp ?? 4.5, ki: p.ki ?? 2.1, kd: p.kd ?? 0.8 };
+}
+
+function getBlockTfResolved(
+  block: DiagramBlock,
+  lqrGainsMap: Map<string, { kp: number; ki: number; kd: number }>,
+  use2DofRef = false
+): { num: number[]; den: number[]; isNonlinear: boolean } {
+  if (block.kind === 'lqr') {
+    const gains = lqrGainsMap.get(block.id);
+    if (gains) {
+      return {
+        num: trimLeadingZeros([gains.kd, gains.kp, gains.ki]),
+        den: [1, 0],
+        isNonlinear: false,
+      };
+    }
+  }
+  if (block.kind === 'pid_2dof' && use2DofRef) {
+    const p = block.params;
+    const kp = p.kp ?? 4.5;
+    const ki = p.ki ?? 2.1;
+    const kd = p.kd ?? 0.8;
+    const b = p.setpointWeightB ?? 0.8;
+    const c = p.setpointWeightC ?? 0.5;
+    if (Math.abs(ki) < 1e-6 && Math.abs(kd) < 1e-6) {
+      return { num: [b * kp], den: [1], isNonlinear: false };
+    }
+    return {
+      num: trimLeadingZeros([c * kd, b * kp, ki]),
+      den: [1, 0],
+      isNonlinear: false,
+    };
+  }
+  return getBlockTransferFunction(block);
+}
+
+function createBlockRuntime(
+  block: DiagramBlock,
+  dt: number,
+  lqrGainsMap: Map<string, { kp: number; ki: number; kd: number }>
+): BlockRuntime {
   const base: BlockRuntime = {
     block,
     mode: 'passthrough',
@@ -225,6 +300,7 @@ function createBlockRuntime(block: DiagramBlock, dt: number): BlockRuntime {
     lastSampleTime: -1e9,
     delayBuffer: [],
     delayWriteIdx: 0,
+    lqrGains: lqrGainsMap.get(block.id),
   };
 
   switch (block.kind) {
@@ -342,20 +418,10 @@ function evalBlockOutput(
     }
 
     case 'pid': {
-      const isPI = rt.block.kind === 'pi_controller';
-      const isPD = rt.block.kind === 'pd_controller';
-      const isLqr = rt.block.kind === 'lqr';
-      let kp = p.kp ?? 4.5;
-      let ki = isPD ? 0 : p.ki ?? 2.1;
-      let kd = isPI ? 0 : p.kd ?? 0.8;
-      if (isLqr) {
-        const q = Math.max(0.1, p.lqrQ ?? 10);
-        const r = Math.max(0.01, p.lqrR ?? 1);
-        const s = Math.sqrt(q / r);
-        kp = p.kp ?? 2.2 * s;
-        ki = p.ki ?? 0.9 * s;
-        kd = p.kd ?? 0.75 * s;
-      }
+      const gains = rt.lqrGains ?? resolveControllerGains(rt.block);
+      const kp = gains.kp;
+      const ki = gains.ki;
+      const kd = gains.kd;
       const N = Math.max(10, p.filterN ?? 80);
       const use2Dof = rt.block.kind === 'pid_2dof' && allow2DofRefWeight;
       const b = use2Dof ? p.setpointWeightB ?? 0.8 : 1.0;
@@ -372,8 +438,18 @@ function evalBlockOutput(
         const kp = p.kp ?? 4.5;
         const ki = p.ki ?? 2.1;
         const kd = p.kd ?? 0.8;
-        const deriv = (inputVal - rt.prevInput) / ts;
-        return kp * inputVal + ki * rt.integral + kd * deriv;
+        const N = Math.max(5, p.filterN ?? 80);
+        // Tustin trapezoidal integral & bilinear filtered derivative at discrete Ts
+        const nextInt = rt.integral + 0.5 * (inputVal + rt.prevInput) * ts;
+        const denom = 2 + N * ts;
+        const dNext =
+          ((2 - N * ts) / denom) * rt.derivState +
+          ((2 * kd * N) / denom) * (inputVal - rt.prevInput);
+        const uRaw = kp * inputVal + ki * nextInt + dNext;
+        if (p.satMin !== undefined || p.satMax !== undefined) {
+          return Math.max(p.satMin ?? -1e4, Math.min(p.satMax ?? 1e4, uRaw));
+        }
+        return uRaw;
       }
       return rt.lastOutput;
     }
@@ -382,11 +458,12 @@ function evalBlockOutput(
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
       const kd = p.kd ?? 0.0;
+      const N = Math.max(5, p.filterN ?? 60);
       const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, rt.lastOutput) : 0;
       const yDelayed = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
       const ePred = inputVal - (yModel - yDelayed);
-      const deriv = (ePred - rt.prevInput) / Math.max(1e-4, dt);
-      const uRaw = kp * ePred + ki * rt.integral + kd * deriv;
+      const deriv = kd * N * (ePred - rt.derivState);
+      const uRaw = kp * ePred + ki * rt.integral + deriv;
       const uMin = p.satMin ?? -25;
       const uMax = p.satMax ?? 25;
       return Math.max(uMin, Math.min(uMax, uRaw));
@@ -510,6 +587,7 @@ function advanceBlockRuntime(
   switch (rt.mode) {
     case 'lti':
       if (rt.ss) stepCanonicalSS(rt.ss, prevInputVal, inputVal, dt, solver);
+      rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
 
@@ -520,6 +598,7 @@ function advanceBlockRuntime(
         rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
       }
       if (rt.ss) stepCanonicalSS(rt.ss, delayedCurr, delayedCurr, dt, solver);
+      rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
     }
@@ -539,7 +618,22 @@ function advanceBlockRuntime(
     case 'digital_pid': {
       const ts = Math.max(dt, p.sampleTime ?? 0.02);
       if (t - rt.lastSampleTime >= ts - 1e-9) {
-        rt.integral += inputVal * ts;
+        const kp = p.kp ?? 4.5;
+        const ki = p.ki ?? 2.1;
+        const kd = p.kd ?? 0.8;
+        const N = Math.max(5, p.filterN ?? 80);
+        const nextInt = rt.integral + 0.5 * (inputVal + rt.prevInput) * ts;
+        const denom = 2 + N * ts;
+        const dNext =
+          ((2 - N * ts) / denom) * rt.derivState +
+          ((2 * kd * N) / denom) * (inputVal - rt.prevInput);
+        const uUnsat = kp * inputVal + ki * nextInt + dNext;
+        const uMin = p.satMin ?? -1e4;
+        const uMax = p.satMax ?? 1e4;
+        if (!((uUnsat > uMax && inputVal > 0) || (uUnsat < uMin && inputVal < 0))) {
+          rt.integral = nextInt;
+        }
+        rt.derivState = dNext;
         rt.prevInput = inputVal;
         rt.lastOutput = outputVal;
         rt.lastSampleTime = t;
@@ -555,11 +649,15 @@ function advanceBlockRuntime(
       const uMax = p.satMax ?? 25;
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
-      const nextInt = rt.integral + ePred * dt;
-      const unsat = kp * ePred + ki * nextInt;
+      const kd = p.kd ?? 0.0;
+      const N = Math.max(5, p.filterN ?? 60);
+      const nextInt = rt.integral + 0.5 * (ePred + rt.prevInput) * dt;
+      const dTerm = kd * N * (ePred - rt.derivState);
+      const unsat = kp * ePred + ki * nextInt + dTerm;
       if (!((unsat > uMax && ePred > 0) || (unsat < uMin && ePred < 0))) {
         rt.integral = nextInt;
       }
+      rt.derivState += (ePred - rt.derivState) * (1 - Math.exp(-N * dt));
       rt.prevInput = ePred;
       if (rt.delayBuffer.length > 0) {
         rt.delayBuffer[rt.delayWriteIdx] = yModel;
@@ -573,6 +671,7 @@ function advanceBlockRuntime(
     case 'sliding_mode': {
       const N = Math.max(10, p.filterN ?? 60);
       rt.derivState += (inputVal - rt.derivState) * (1 - Math.exp(-N * dt));
+      rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
     }
@@ -581,7 +680,7 @@ function advanceBlockRuntime(
       const k = p.gain ?? 1.0;
       const lo = p.satMin ?? -5;
       const hi = p.satMax ?? 5;
-      const nextInt = rt.integral + 0.5 * (inputVal + rt.prevInput) * dt;
+      const nextInt = rt.integral + 0.5 * (inputVal + prevInputVal) * dt;
       const nextOut = k * nextInt;
       if (!((nextOut > hi && inputVal > 0) || (nextOut < lo && inputVal < 0))) {
         rt.integral = nextInt;
@@ -594,6 +693,7 @@ function advanceBlockRuntime(
     case 'derivative': {
       const N = Math.max(5, p.filterN ?? 50);
       rt.derivState += (inputVal - rt.derivState) * (1 - Math.exp(-N * dt));
+      rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
     }
@@ -609,6 +709,7 @@ function advanceBlockRuntime(
     case 'bias_block':
     case 'pwm_dac_out':
     case 'passthrough':
+      rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
 
@@ -618,6 +719,7 @@ function advanceBlockRuntime(
         rt.lastOutput = inputVal;
         rt.lastSampleTime = t;
       }
+      rt.prevInput = inputVal;
       break;
     }
 
@@ -626,12 +728,13 @@ function advanceBlockRuntime(
         rt.delayBuffer[rt.delayWriteIdx] = inputVal;
         rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
       }
+      rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
   }
 }
 
-function evalSourceSignal(block: DiagramBlock | undefined, t: number): number {
+function evalSourceSignal(block: DiagramBlock | undefined, t: number, totalT = 5.0): number {
   if (!block) return 1.0;
   const p = block.params;
   const amp = p.stepAmplitude ?? 1.0;
@@ -666,9 +769,12 @@ function evalSourceSignal(block: DiagramBlock | undefined, t: number): number {
     case 'chirp_signal': {
       const f0 = p.frequency ?? 0.3;
       const f1 = p.freqEnd ?? 4.0;
-      const dur = 5.0;
-      const instFreq = f0 + ((f1 - f0) * Math.min(t, dur)) / dur;
-      return amp * Math.sin(2 * Math.PI * instFreq * t);
+      const dur = Math.max(0.5, totalT);
+      const tc = Math.min(t, dur);
+      const slope = (f1 - f0) / dur;
+      const phase =
+        2 * Math.PI * (f0 * tc + 0.5 * slope * tc * tc + (t > dur ? f1 * (t - dur) : 0));
+      return amp * Math.sin(phase);
     }
     case 'noise': {
       const std = p.noiseStd ?? 0.12;
@@ -734,7 +840,10 @@ function computeMultiLoopFrequencyResponse(
   blocks: DiagramBlock[],
   wires: DiagramWire[],
   outerSum: DiagramBlock,
-  primarySourceId: string | undefined
+  primarySourceId: string | undefined,
+  lqrGainsMap: Map<string, { kp: number; ki: number; kd: number }>,
+  fallbackNum: number[],
+  fallbackDen: number[]
 ) {
   const activeBlocks = blocks.filter((b) => !SINK_KINDS.has(b.kind));
   const idxMap = new Map<string, number>();
@@ -742,16 +851,19 @@ function computeMultiLoopFrequencyResponse(
 
   const outerIdx = idxMap.get(outerSum.id);
   if (outerIdx === undefined) {
-    return computeFrequencyResponse([1], [1, 2, 4]);
+    return computeFrequencyResponse(fallbackNum, fallbackDen);
   }
 
-  // Incoming feedback edges to outerSum (excluding source inputs and feedforward inputs)
+  // Incoming feedback edges to outerSum (excluding source inputs)
   const fbToOuter = wires.filter(
     (w) =>
       w.toBlockId === outerSum.id &&
       w.fromBlockId !== primarySourceId &&
       !SOURCE_KINDS.has(blocks.find((b) => b.id === w.fromBlockId)?.kind ?? '')
   );
+  if (fbToOuter.length === 0) {
+    return computeFrequencyResponse(fallbackNum, fallbackDen);
+  }
 
   const numFreq = 240;
   const samples: { omega: number; L: ComplexNumber }[] = [];
@@ -766,11 +878,10 @@ function computeMultiLoopFrequencyResponse(
       if (SOURCE_KINDS.has(blk.kind) || blk.kind === 'summing_point') {
         return { re: 1, im: 0 };
       }
-      const tf = getBlockTransferFunction(blk);
+      const tf = getBlockTfResolved(blk, lqrGainsMap);
       return complexDiv(polyEvalComplex(tf.num, s), polyEvalComplex(tf.den, s));
     });
 
-    // Build (I - M) X = b with outerSum feedback broken and unit excitation injected at outerSum
     const A: ComplexNumber[][] = Array.from({ length: n }, (_, r) =>
       Array.from({ length: n }, (__, c) => ({ re: r === c ? 1 : 0, im: 0 }))
     );
@@ -784,7 +895,6 @@ function computeMultiLoopFrequencyResponse(
       const fromBlk = activeBlocks[fromIdx];
       const toBlk = activeBlocks[toIdx];
       if (SOURCE_KINDS.has(fromBlk.kind)) continue;
-      // Break outer feedback return at outerSum so we measure open-loop return ratio L(jω)
       if (toBlk.id === outerSum.id && fbToOuter.some((fw) => fw.id === w.id)) continue;
 
       const sign = getWireSign(toBlk, w);
@@ -797,30 +907,31 @@ function computeMultiLoopFrequencyResponse(
     for (const fw of fbToOuter) {
       const fIdx = idxMap.get(fw.fromBlockId);
       if (fIdx === undefined) continue;
-      const sign = getWireSign(outerSum, fw); // typically -1
-      // Return ratio L(jω) = -sign * X[from] (since closed-loop char eq is 1 + L = 0 for neg feedback)
+      const sign = getWireSign(outerSum, fw);
       Lval = complexAdd(Lval, complexMul(X[fIdx], { re: -sign, im: 0 }));
     }
     samples.push({ omega, L: Lval });
   }
 
-  // Infer origin poles from low-frequency phase angle of L(j*0.1):
-  // Phase near -90*k gives k origin poles cleanly across multi-loop graphs
-  const firstL = samples[0]?.L ?? { re: 1, im: 0 };
-  const rawPhase0 = (Math.atan2(firstL.im, firstL.re) * 180) / Math.PI;
-  const inferredOriginPoles = rawPhase0 > 10 ? 1 : rawPhase0 < -120 ? 2 : 0;
-  return extractBodeAndMargins(samples, inferredOriginPoles);
+  let originPoles = 0;
+  for (let i = fallbackDen.length - 1; i >= 0; i--) {
+    if (Math.abs(fallbackDen[i]) < 1e-10) originPoles++;
+    else break;
+  }
+  return extractBodeAndMargins(samples, originPoles);
 }
 
 /**
- * Rational signal-flow reduction for symbolic T(s) & L(s) covering Cascade loops + Feedforward
+ * Exact symbolic rational polynomial elimination over Q(s) for arbitrary single- or multi-loop block graphs.
+ * Solves (I - M(s)) X(s) = B(s) directly in rational form without topology heuristics or hardcoded fallbacks.
  */
 function reduceMultiLoopSymbolic(
   blocks: DiagramBlock[],
   wires: DiagramWire[],
   primarySourceId: string | undefined,
   outerSum: DiagramBlock | undefined,
-  outputBlockId: string | undefined
+  outputBlockId: string | undefined,
+  lqrGainsMap: Map<string, { kp: number; ki: number; kd: number }>
 ): {
   forwardNum: number[];
   forwardDen: number[];
@@ -832,232 +943,381 @@ function reduceMultiLoopSymbolic(
   closedLoopDen: number[];
 } {
   type Rat = { num: number[]; den: number[] };
-  const addRat = (a: Rat, b: Rat): Rat => ({
-    num: trimLeadingZeros(polyAdd(polyMul(a.num, b.den), polyMul(b.num, a.den))),
-    den: trimLeadingZeros(polyMul(a.den, b.den)),
-  });
-  const mulRat = (a: Rat, b: Rat): Rat => ({
-    num: trimLeadingZeros(polyMul(a.num, b.num)),
-    den: trimLeadingZeros(polyMul(a.den, b.den)),
-  });
-  const feedbackRat = (fwd: Rat, fb: Rat, sign: -1 | 1): Rat => ({
-    num: trimLeadingZeros(polyMul(fwd.num, fb.den)),
-    den: trimLeadingZeros(
-      sign === -1
-        ? polyAdd(polyMul(fwd.den, fb.den), polyMul(fwd.num, fb.num))
-        : polySub(polyMul(fwd.den, fb.den), polyMul(fwd.num, fb.num))
-    ),
-  });
 
-  const blockMap = new Map(blocks.map((b) => [b.id, b]));
-  const sumBlocks = blocks.filter((b) => b.kind === 'summing_point');
-
-  // Helper: compose series chain from startId up to (excluding) stopIds along non-sink path, stopping at outputBlockId
-  const collectChain = (startId: string, stopIds: Set<string>): DiagramBlock[] => {
-    const res: DiagramBlock[] = [];
-    const seen = new Set<string>();
-    let curId: string | undefined = startId;
-    while (curId && !seen.has(curId) && !stopIds.has(curId)) {
-      seen.add(curId);
-      const blk = blockMap.get(curId);
-      if (!blk || SINK_KINDS.has(blk.kind) || blk.kind === 'sensor') break;
-      res.push(blk);
-      if (outputBlockId && curId === outputBlockId) break;
-      const outs = wires.filter(
-        (w) =>
-          w.fromBlockId === curId &&
-          !SINK_KINDS.has(blockMap.get(w.toBlockId)?.kind ?? '') &&
-          blockMap.get(w.toBlockId)?.kind !== 'sensor' &&
-          !(blockMap.get(w.toBlockId)?.kind === 'summing_point' && w.toPort === 'minus')
-      );
-      const next = outs.find((w) => w.toPort === 'in') ?? outs[0];
-      curId = next?.toBlockId;
-    }
-    return res;
+  const cleanPoly = (p: number[]): number[] => {
+    const maxAbs = Math.max(...p.map(Math.abs), 0);
+    if (maxAbs < 1e-13) return [0];
+    const tol = 1e-11 * maxAbs;
+    let start = 0;
+    while (start < p.length - 1 && Math.abs(p[start]) <= tol) start++;
+    const trimmed = p.slice(start).map((v) => (Math.abs(v) <= tol ? 0 : v));
+    return trimmed.length > 0 ? trimmed : [0];
   };
 
-  const chainToRat = (chain: DiagramBlock[]): Rat => {
-    let r: Rat = { num: [1], den: [1] };
-    for (const b of chain) {
-      if (b.kind === 'summing_point' || SOURCE_KINDS.has(b.kind)) continue;
-      const tf = getBlockTransferFunction(b);
-      r = mulRat(r, { num: tf.num, den: tf.den });
-    }
-    return r;
+  const isZeroPoly = (p: number[]) => {
+    const maxAbs = Math.max(...p.map(Math.abs), 0);
+    return maxAbs < 1e-12;
   };
 
-  // Detect Inner Cascade Loop (second summing point fed from outer loop path)
-  const innerSum = sumBlocks.find((s) => s.id !== outerSum?.id);
-  const stopAllSums = new Set(sumBlocks.map((s) => s.id));
+  const polyDivExact = (dividendRaw: number[], divisorRaw: number[]): { q: number[]; r: number[] } => {
+    const a = [...cleanPoly(dividendRaw)];
+    const b = cleanPoly(divisorRaw);
+    if (isZeroPoly(b) || a.length < b.length) return { q: [0], r: a };
+    const maxA = Math.max(...a.map(Math.abs), 1);
+    const q = new Array(a.length - b.length + 1).fill(0);
+    for (let i = 0; i <= a.length - b.length; i++) {
+      const coeff = a[i] / b[0];
+      q[i] = coeff;
+      for (let j = 0; j < b.length; j++) {
+        a[i + j] -= coeff * b[j];
+        if (Math.abs(a[i + j]) <= 1e-11 * maxA) a[i + j] = 0;
+      }
+    }
+    return { q: cleanPoly(q), r: cleanPoly(a) };
+  };
 
-  if (outerSum && innerSum) {
-    // Check if innerSum has feedback (inner loop) OR feedforward (parallel addition from primarySource)
-    const innerInputs = wires.filter((w) => w.toBlockId === innerSum.id);
-    const hasFfFromSource = innerInputs.some(
-      (w) =>
-        w.fromBlockId === primarySourceId ||
-        blocks.some(
-          (b) =>
-            b.id === w.fromBlockId &&
-            b.kind === 'feedforward_gain'
-        )
-    );
+  const normRat = (numRaw: number[], denRaw: number[]): Rat => {
+    let n = cleanPoly(numRaw);
+    let d = cleanPoly(denRaw);
+    if (isZeroPoly(n)) return { num: [0], den: [1] };
+    if (isZeroPoly(d)) return { num: n, den: [1] };
 
-    if (hasFfFromSource) {
-      // Feedforward + Feedback topology: Source -> outerSum -> G_ctrl -> innerSum -> G_plant -> output
-      // Plus Source -> (optional FF block) -> innerSum
-      const outerOutWire = wires.find((w) => w.fromBlockId === outerSum.id);
-      const ctrlChain = outerOutWire ? collectChain(outerOutWire.toBlockId, stopAllSums) : [];
-      const Gctrl = chainToRat(ctrlChain);
+    const maxN = Math.max(...n.map(Math.abs), 1);
+    const maxD = Math.max(...d.map(Math.abs), 1);
+    // Cancel common origin poles/zeros (s^k) using relative zero threshold
+    while (
+      n.length > 1 &&
+      d.length > 1 &&
+      Math.abs(n[n.length - 1]) <= 1e-10 * maxN &&
+      Math.abs(d[d.length - 1]) <= 1e-10 * maxD
+    ) {
+      n = n.slice(0, -1);
+      d = d.slice(0, -1);
+    }
 
-      const innerOutWire = wires.find((w) => w.fromBlockId === innerSum.id);
-      const plantChain = innerOutWire ? collectChain(innerOutWire.toBlockId, stopAllSums) : [];
-      const Gplant = chainToRat(plantChain);
+    // Cancel common polynomial factors via verified Euclidean GCD
+    if (n.length >= 2 && d.length >= 2) {
+      let pA = n.map((v) => v / maxN);
+      let pB = d.map((v) => v / maxD);
+      let steps = 0;
+      while (!isZeroPoly(pB) && pB.length > 1 && steps < 14) {
+        const { r } = polyDivExact(pA, pB);
+        const maxR = Math.max(...r.map(Math.abs), 0);
+        if (maxR < 1e-7) break;
+        pA = pB;
+        pB = r.map((v) => v / maxR);
+        steps++;
+      }
+      const candGcd = !isZeroPoly(pB) && pB.length > 1 ? pB : pA;
+      if (candGcd.length >= 2) {
+        const divN = polyDivExact(n, candGcd);
+        const divD = polyDivExact(d, candGcd);
+        if (
+          Math.max(...divN.r.map(Math.abs), 0) < 1e-6 * maxN &&
+          Math.max(...divD.r.map(Math.abs), 0) < 1e-6 * maxD
+        ) {
+          n = divN.q;
+          d = divD.q;
+        }
+      }
+    }
 
-      // Find feedforward branch from primarySource to innerSum
-      let Gff: Rat = { num: [0], den: [1] };
-      if (primarySourceId) {
-        const srcOuts = wires.filter((w) => w.fromBlockId === primarySourceId && w.toBlockId !== outerSum.id);
-        for (const so of srcOuts) {
-          const ffChain = collectChain(so.toBlockId, stopAllSums);
-          if (ffChain.some((b) => SOURCE_KINDS.has(b.kind))) continue;
-          const arrivesAtInner = wires.some(
-            (w) =>
-              w.toBlockId === innerSum.id &&
-              (w.fromBlockId === so.fromBlockId || ffChain.some((b) => b.id === w.fromBlockId))
-          );
-          if (arrivesAtInner) {
-            const ffRat = chainToRat(ffChain);
-            Gff = addRat(Gff, ffRat);
+    const lead = Math.abs(d[0]) > 1e-12 ? d[0] : 1;
+    return {
+      num: cleanPoly(n.map((v) => v / lead)),
+      den: cleanPoly(d.map((v) => v / lead)),
+    };
+  };
+
+  // Division-free sparse polynomial matrix determinant via memoized Laplace bitmask DP (m <= 14)
+  // or Bareiss fraction-free elimination fallback (m > 14).
+  const detPolyMatrix = (mat: number[][][]): number[] => {
+    const m = mat.length;
+    if (m === 0) return [1];
+    if (m === 1) return cleanPoly(mat[0][0]);
+    if (m === 2) {
+      return cleanPoly(polySub(polyMul(mat[0][0], mat[1][1]), polyMul(mat[0][1], mat[1][0])));
+    }
+
+    if (m <= 14) {
+      const memo = new Map<number, number[]>();
+      const fullMask = (1 << m) - 1;
+      const solveDet = (row: number, usedMask: number): number[] => {
+        if (row === m) return [1];
+        const key = usedMask;
+        const cached = memo.get(key);
+        if (cached) return cached;
+
+        let acc = [0];
+        let minorColIdx = 0;
+        for (let col = 0; col < m; col++) {
+          if (usedMask & (1 << col)) continue;
+          const entry = mat[row][col];
+          if (!isZeroPoly(entry)) {
+            const sub = solveDet(row + 1, usedMask | (1 << col));
+            if (!isZeroPoly(sub)) {
+              const prod = polyMul(entry, sub);
+              acc = minorColIdx % 2 === 0 ? polyAdd(acc, prod) : polySub(acc, prod);
+            }
+          }
+          minorColIdx++;
+        }
+        const cleaned = cleanPoly(acc);
+        memo.set(key, cleaned);
+        return cleaned;
+      };
+      const res = solveDet(0, 0);
+      return usedMaskGuard(res, fullMask);
+    }
+
+    // Bareiss fraction-free polynomial determinant for large matrices (m > 14)
+    const B: number[][][] = mat.map((row) => row.map((cell) => [...cleanPoly(cell)]));
+    let prevPivot: number[] = [1];
+    let sign = 1;
+    for (let k = 0; k < m - 1; k++) {
+      if (isZeroPoly(B[k][k])) {
+        let swapRow = -1;
+        for (let r = k + 1; r < m; r++) {
+          if (!isZeroPoly(B[r][k])) {
+            swapRow = r;
+            break;
           }
         }
+        if (swapRow < 0) return [0];
+        const tmp = B[k];
+        B[k] = B[swapRow];
+        B[swapRow] = tmp;
+        sign = -sign;
       }
+      const pivot = B[k][k];
+      for (let i = k + 1; i < m; i++) {
+        for (let j = k + 1; j < m; j++) {
+          const num = polySub(polyMul(B[i][j], pivot), polyMul(B[i][k], B[k][j]));
+          B[i][j] = k === 0 ? cleanPoly(num) : cleanPoly(polyDivExact(num, prevPivot).q);
+        }
+      }
+      prevPivot = pivot;
+    }
+    const last = cleanPoly(B[m - 1][m - 1]);
+    return sign < 0 ? cleanPoly(polyScale(last, -1)) : last;
+  };
 
-      // Trace feedback to outerSum
-      const fbWire = wires.find(
-        (w) =>
-          w.toBlockId === outerSum.id &&
-          w.fromBlockId !== primarySourceId &&
-          !SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')
+  const usedMaskGuard = (p: number[], _mask: number) => p;
+
+  // Solve polynomial system P(s) * X(s) = R(s) for selected target columns
+  // Eliminating scalar (degree-0 diagonal) non-target rows first without polynomial division.
+  const solvePolySystemCramer = (
+    Porig: number[][][],
+    Rorig: number[][],
+    keepIndices: number[]
+  ): { den: number[]; nums: Map<number, number[]> } => {
+    const dim = Rorig.length;
+    const keepSet = new Set(keepIndices);
+    const active = new Array(dim).fill(true);
+    const P = Porig.map((row) => row.map((cell) => [...cleanPoly(cell)]));
+    const R = Rorig.map((cell) => [...cleanPoly(cell)]);
+
+    // Eliminate trivial scalar rows (deg(P[k][k]) === 0) not in keepSet -> 0 division!
+    for (let k = 0; k < dim; k++) {
+      if (keepSet.has(k)) continue;
+      const diag = P[k][k];
+      if (diag.length !== 1 || Math.abs(diag[0]) < 1e-12) continue;
+      const invDiag = 1 / diag[0];
+      active[k] = false;
+      for (let i = 0; i < dim; i++) {
+        if (!active[i] || i === k || isZeroPoly(P[i][k])) continue;
+        const factor = polyScale(P[i][k], invDiag);
+        P[i][k] = [0];
+        for (let j = 0; j < dim; j++) {
+          if (!active[j] || j === k || isZeroPoly(P[k][j])) continue;
+          P[i][j] = cleanPoly(polySub(P[i][j], polyMul(factor, P[k][j])));
+        }
+        if (!isZeroPoly(R[k])) {
+          R[i] = cleanPoly(polySub(R[i], polyMul(factor, R[k])));
+        }
+      }
+    }
+
+    const remIndices: number[] = [];
+    for (let i = 0; i < dim; i++) {
+      if (active[i]) remIndices.push(i);
+    }
+    const m = remIndices.length;
+    const Pred: number[][][] = remIndices.map((ri) => remIndices.map((ci) => P[ri][ci]));
+    const Rred: number[][] = remIndices.map((ri) => R[ri]);
+
+    const den = detPolyMatrix(Pred);
+    const nums = new Map<number, number[]>();
+    for (const targetOrigIdx of keepIndices) {
+      const localCol = remIndices.indexOf(targetOrigIdx);
+      if (localCol < 0) {
+        nums.set(targetOrigIdx, [0]);
+        continue;
+      }
+      const Psub = Pred.map((row, r) =>
+        row.map((cell, c) => (c === localCol ? Rred[r] : cell))
       );
-      let H: Rat = { num: [1], den: [1] };
-      if (fbWire) {
-        const fbSrc = blockMap.get(fbWire.fromBlockId);
-        if (fbSrc && fbSrc.id !== outputBlockId && !plantChain.some((b) => b.id === fbSrc.id)) {
-          H = chainToRat([fbSrc]);
-        }
-      }
-
-      // Open-loop return ratio L = Gctrl * Gplant * H
-      // Closed-loop T(s) = ((Nc/Dc + Nf/Df) * (Np/Dp)) / (1 + L)
-      //                  = ((Nc*Df + Nf*Dc) * Np * Dh) / (Df * (Dc*Dp*Dh + Nc*Np*Nh))
-      const openLoop = mulRat(mulRat(Gctrl, Gplant), H);
-      const loopDen = polyAdd(openLoop.den, openLoop.num);
-      const ffDen = trimLeadingZeros(Gff.den);
-      const combinedNum = polyAdd(polyMul(Gctrl.num, ffDen), polyMul(Gff.num, Gctrl.den));
-      const effNum = polyMul(polyMul(combinedNum, Gplant.num), H.den);
-      const effDen = polyMul(ffDen, loopDen);
-
-      return {
-        forwardNum: mulRat(Gctrl, Gplant).num,
-        forwardDen: mulRat(Gctrl, Gplant).den,
-        feedbackNum: H.num,
-        feedbackDen: H.den,
-        openLoopNum: openLoop.num,
-        openLoopDen: openLoop.den,
-        closedLoopNum: trimLeadingZeros(effNum),
-        closedLoopDen: trimLeadingZeros(effDen),
-      };
+      nums.set(targetOrigIdx, detPolyMatrix(Psub));
     }
+    return { den, nums };
+  };
 
-    // Cascade Inner/Outer Loop: outerSum -> G_outer -> innerSum -> G_inner -> [inner takeoff] -> G_post -> output
-    const outerOutWire = wires.find((w) => w.fromBlockId === outerSum.id);
-    const outerCtrlChain = outerOutWire ? collectChain(outerOutWire.toBlockId, stopAllSums) : [];
-    const Gouter = chainToRat(outerCtrlChain);
+  const activeBlocks = blocks.filter((b) => !SOURCE_KINDS.has(b.kind) && !SINK_KINDS.has(b.kind));
+  const idxMap = new Map<string, number>();
+  activeBlocks.forEach((b, idx) => idxMap.set(b.id, idx));
+  const outIdx = outputBlockId ? idxMap.get(outputBlockId) : undefined;
 
-    const innerOutWire = wires.find((w) => w.fromBlockId === innerSum.id);
-    const fullInnerChain = innerOutWire ? collectChain(innerOutWire.toBlockId, stopAllSums) : [];
-
-    // Trace multi-block inner feedback backwards from innerSum
-    const innerFbWire = wires.find(
-      (w) =>
-        w.toBlockId === innerSum.id &&
-        !outerCtrlChain.some((b) => b.id === w.fromBlockId) &&
-        w.fromBlockId !== outerSum.id
-    );
-    let Hinner: Rat = { num: [1], den: [1] };
-    let innerSplitIdx = fullInnerChain.length - 1;
-    if (innerFbWire) {
-      const innerFwdIds = new Set(fullInnerChain.map((b) => b.id));
-      const innerFbChain: DiagramBlock[] = [];
-      const seenFb = new Set<string>();
-      let curFbWire: DiagramWire | undefined = innerFbWire;
-      while (curFbWire && !seenFb.has(curFbWire.fromBlockId)) {
-        const srcBlk = blockMap.get(curFbWire.fromBlockId);
-        if (!srcBlk || srcBlk.id === innerSum.id || srcBlk.id === outerSum.id) break;
-        if (innerFwdIds.has(srcBlk.id)) {
-          const idx = fullInnerChain.findIndex((b) => b.id === srcBlk.id);
-          if (idx >= 0) innerSplitIdx = idx;
-          break;
-        }
-        seenFb.add(srcBlk.id);
-        innerFbChain.push(srcBlk);
-        curFbWire = wires.find((w) => w.toBlockId === srcBlk.id);
-      }
-      if (innerFbChain.length > 0) {
-        Hinner = chainToRat(innerFbChain.reverse());
-      }
-    }
-
-    const innerCoreChain = fullInnerChain.slice(0, innerSplitIdx + 1);
-    const postInnerChain = fullInnerChain.slice(innerSplitIdx + 1);
-    const Ginner = chainToRat(innerCoreChain);
-    const Gpost = chainToRat(postInnerChain);
-
-    const innerSign: -1 | 1 = (innerSum.params.signs ?? '+-') === '++' ? 1 : -1;
-    const Tinner = innerFbWire ? feedbackRat(Ginner, Hinner, innerSign) : Ginner;
-
-    // Outer feedback
-    const outerFbWire = wires.find(
-      (w) =>
-        w.toBlockId === outerSum.id &&
-        w.fromBlockId !== primarySourceId &&
-        !SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')
-    );
-    let Houter: Rat = { num: [1], den: [1] };
-    if (outerFbWire) {
-      const fbBlk = blockMap.get(outerFbWire.fromBlockId);
-      if (fbBlk && !fullInnerChain.some((b) => b.id === fbBlk.id)) {
-        Houter = chainToRat([fbBlk]);
-      }
-    }
-
-    const fwdTotal = mulRat(mulRat(Gouter, Tinner), Gpost);
-    const openLoop = mulRat(fwdTotal, Houter);
-    const outerSign: -1 | 1 = (outerSum.params.signs ?? '+-') === '++' ? 1 : -1;
-    const closedLoop = outerFbWire ? feedbackRat(fwdTotal, Houter, outerSign) : fwdTotal;
-
+  if (activeBlocks.length === 0 || outIdx === undefined) {
     return {
-      forwardNum: fwdTotal.num,
-      forwardDen: fwdTotal.den,
-      feedbackNum: Houter.num,
-      feedbackDen: Houter.den,
-      openLoopNum: openLoop.num,
-      openLoopDen: openLoop.den,
-      closedLoopNum: closedLoop.num,
-      closedLoopDen: closedLoop.den,
+      forwardNum: [1],
+      forwardDen: [1],
+      feedbackNum: [1],
+      feedbackDen: [1],
+      openLoopNum: [1],
+      openLoopDen: [1],
+      closedLoopNum: [1],
+      closedLoopDen: [1],
     };
   }
 
+  const n = activeBlocks.length;
+  const blockN: number[][] = [];
+  const blockD: number[][] = [];
+  for (const blk of activeBlocks) {
+    if (blk.kind === 'summing_point') {
+      blockN.push([1]);
+      blockD.push([1]);
+    } else {
+      const tf = getBlockTfResolved(blk, lqrGainsMap);
+      const norm = normRat(tf.num, tf.den);
+      blockN.push(norm.num);
+      blockD.push(norm.den);
+    }
+  }
+
+  // 1. Solve closed-loop system D_i(s) X_i(s) - sum_j (s_ij N_i(s)) X_j(s) = B_i(s) R(s)
+  const Pcl: number[][][] = Array.from({ length: n }, (_, r) =>
+    Array.from({ length: n }, (__, c) => (r === c ? [...blockD[r]] : [0]))
+  );
+  const Rcl: number[][] = Array.from({ length: n }, () => [0]);
+
+  let rSignAtOuter = 1;
+  for (const w of wires) {
+    const toIdx = idxMap.get(w.toBlockId);
+    if (toIdx === undefined) continue;
+    const toBlk = activeBlocks[toIdx];
+    const sign = getWireSign(toBlk, w);
+    const signedN = sign === -1 ? polyScale(blockN[toIdx], -1) : blockN[toIdx];
+
+    if (w.fromBlockId === primarySourceId) {
+      Rcl[toIdx] = cleanPoly(polyAdd(Rcl[toIdx], signedN));
+      if (outerSum && toBlk.id === outerSum.id) rSignAtOuter = sign;
+      continue;
+    }
+    const fromIdx = idxMap.get(w.fromBlockId);
+    if (fromIdx === undefined) continue;
+    Pcl[toIdx][fromIdx] = cleanPoly(polySub(Pcl[toIdx][fromIdx], signedN));
+  }
+
+  // Exact 2-DOF reference feedforward correction: (N_ref(s) - N_fb(s)) * sign_R * R(s)
+  if (outerSum) {
+    for (const w of wires) {
+      if (w.fromBlockId !== outerSum.id) continue;
+      const toIdx = idxMap.get(w.toBlockId);
+      if (toIdx === undefined) continue;
+      const toBlk = activeBlocks[toIdx];
+      if (toBlk.kind === 'pid_2dof') {
+        const tfRef = getBlockTfResolved(toBlk, lqrGainsMap, true);
+        const tfFb = getBlockTfResolved(toBlk, lqrGainsMap, false);
+        const diffNum = cleanPoly(
+          polySub(polyMul(tfRef.num, tfFb.den), polyMul(tfFb.num, tfRef.den))
+        );
+        const diffDen = cleanPoly(polyMul(tfRef.den, tfFb.den));
+        const { q } = polyDivExact(polyMul(blockD[toIdx], diffNum), diffDen);
+        const corr = rSignAtOuter === -1 ? polyScale(q, -1) : q;
+        Rcl[toIdx] = cleanPoly(polyAdd(Rcl[toIdx], corr));
+      }
+    }
+  }
+
+  const clSolved = solvePolySystemCramer(Pcl, Rcl, [outIdx]);
+  const T = normRat(clSolved.nums.get(outIdx) ?? [0], clSolved.den);
+
+  // 2. Solve broken outer-loop system for exact L(s), G_fwd(s), and H_fb(s)
+  const outerIdx = outerSum ? idxMap.get(outerSum.id) : undefined;
+  const fbToOuter = outerSum
+    ? wires.filter(
+        (w) =>
+          w.toBlockId === outerSum.id &&
+          w.fromBlockId !== primarySourceId &&
+          !SOURCE_KINDS.has(blocks.find((b) => b.id === w.fromBlockId)?.kind ?? '')
+      )
+    : [];
+
+  if (outerIdx === undefined || fbToOuter.length === 0) {
+    return {
+      forwardNum: T.num,
+      forwardDen: T.den,
+      feedbackNum: [1],
+      feedbackDen: [1],
+      openLoopNum: T.num,
+      openLoopDen: T.den,
+      closedLoopNum: T.num,
+      closedLoopDen: T.den,
+    };
+  }
+
+  const fbSet = new Set(fbToOuter.map((w) => w.id));
+  const Pol: number[][][] = Array.from({ length: n }, (_, r) =>
+    Array.from({ length: n }, (__, c) => (r === c ? [...blockD[r]] : [0]))
+  );
+  const Rol: number[][] = Array.from({ length: n }, () => [0]);
+  Rol[outerIdx] = [...blockD[outerIdx]];
+
+  for (const w of wires) {
+    if (fbSet.has(w.id)) continue;
+    const fromIdx = idxMap.get(w.fromBlockId);
+    const toIdx = idxMap.get(w.toBlockId);
+    if (fromIdx === undefined || toIdx === undefined) continue;
+    const toBlk = activeBlocks[toIdx];
+    const sign = getWireSign(toBlk, w);
+    const signedN = sign === -1 ? polyScale(blockN[toIdx], -1) : blockN[toIdx];
+    Pol[toIdx][fromIdx] = cleanPoly(polySub(Pol[toIdx][fromIdx], signedN));
+  }
+
+  const olKeepSet = new Set<number>([outIdx]);
+  for (const fw of fbToOuter) {
+    const fIdx = idxMap.get(fw.fromBlockId);
+    if (fIdx !== undefined) olKeepSet.add(fIdx);
+  }
+
+  const olSolved = solvePolySystemCramer(Pol, Rol, Array.from(olKeepSet));
+  let lNumSum = [0];
+  for (const fw of fbToOuter) {
+    const fIdx = idxMap.get(fw.fromBlockId);
+    if (fIdx === undefined) continue;
+    const sign = getWireSign(outerSum!, fw);
+    const branchNum = olSolved.nums.get(fIdx) ?? [0];
+    const contrib = sign === -1 ? branchNum : polyScale(branchNum, -1);
+    lNumSum = cleanPoly(polyAdd(lNumSum, contrib));
+  }
+
+  const L = normRat(lNumSum, olSolved.den);
+  const outOlNum = olSolved.nums.get(outIdx) ?? [0];
+  const Gfwd = isZeroPoly(outOlNum) ? T : normRat(outOlNum, olSolved.den);
+  const Hfb = isZeroPoly(Gfwd.num)
+    ? { num: [1], den: [1] }
+    : normRat(polyMul(L.num, Gfwd.den), polyMul(L.den, Gfwd.num));
+
   return {
-    forwardNum: [1],
-    forwardDen: [1],
-    feedbackNum: [1],
-    feedbackDen: [1],
-    openLoopNum: [1],
-    openLoopDen: [1],
-    closedLoopNum: [1],
-    closedLoopDen: [1, 2, 4],
+    forwardNum: Gfwd.num,
+    forwardDen: Gfwd.den,
+    feedbackNum: Hfb.num,
+    feedbackDen: Hfb.den,
+    openLoopNum: L.num,
+    openLoopDen: L.den,
+    closedLoopNum: T.num,
+    closedLoopDen: T.den,
   };
 }
 
@@ -1214,24 +1474,38 @@ export function analyzeDiagramGraph(
     if (tf.isNonlinear) nonlinearBlocks.push(blk.title);
   }
 
+  // Resolve LQR gains via CARE using connected plant transfer function
+  const plantTf = plantBlock ? getBlockTransferFunction(plantBlock) : { num: [1], den: [1, 2, 4] };
+  const sensorTf = sensorBlock ? getBlockTransferFunction(sensorBlock) : { num: [1], den: [1] };
+  const lqrGainsMap = new Map<string, { kp: number; ki: number; kd: number }>();
+  for (const blk of blocks) {
+    if (blk.kind === 'lqr') {
+      lqrGainsMap.set(blk.id, resolveControllerGains(blk, plantTf));
+    }
+  }
+
   // 4. Symbolic Polynomial Reduction & Frequency Response
   let forwardNum = [1];
   let forwardDen = [1];
+  let forwardRefNum = [1];
   let feedbackNum = [1];
   let feedbackDen = [1];
   let openLoopNum = [1];
   let openLoopDen = [1];
   let closedLoopNum = [1];
-  let closedLoopDen = [1, 2, 4];
+  let closedLoopDen = [1];
 
   if (!isMultiLoop) {
     for (const blk of forwardActive) {
-      const tf = getBlockTransferFunction(blk);
+      const tf = getBlockTfResolved(blk, lqrGainsMap, false);
       forwardNum = polyMul(forwardNum, tf.num);
       forwardDen = polyMul(forwardDen, tf.den);
+
+      const tfRef = getBlockTfResolved(blk, lqrGainsMap, blk.kind === 'pid_2dof');
+      forwardRefNum = polyMul(forwardRefNum, tfRef.num);
     }
     for (const blk of feedbackBlocks) {
-      const tf = getBlockTransferFunction(blk);
+      const tf = getBlockTfResolved(blk, lqrGainsMap);
       feedbackNum = polyMul(feedbackNum, tf.num);
       feedbackDen = polyMul(feedbackDen, tf.den);
     }
@@ -1239,19 +1513,26 @@ export function analyzeDiagramGraph(
     openLoopDen = polyMul(forwardDen, feedbackDen);
 
     if (hasFeedbackLoop) {
-      closedLoopNum = polyMul(forwardNum, feedbackDen);
+      closedLoopNum = polyMul(forwardRefNum, feedbackDen);
       closedLoopDen =
         feedbackSign === -1
           ? polyAdd(openLoopDen, openLoopNum)
           : polySub(openLoopDen, openLoopNum);
     } else {
-      closedLoopNum = forwardNum;
+      closedLoopNum = forwardRefNum;
       closedLoopDen = forwardDen;
     }
     closedLoopNum = trimLeadingZeros(closedLoopNum);
     closedLoopDen = trimLeadingZeros(closedLoopDen);
   } else {
-    const multiSym = reduceMultiLoopSymbolic(blocks, wires, sourceBlock?.id, sumBlock, outputBlock?.id);
+    const multiSym = reduceMultiLoopSymbolic(
+      blocks,
+      wires,
+      sourceBlock?.id,
+      sumBlock,
+      outputBlock?.id,
+      lqrGainsMap
+    );
     forwardNum = multiSym.forwardNum;
     forwardDen = multiSym.forwardDen;
     feedbackNum = multiSym.feedbackNum;
@@ -1270,7 +1551,7 @@ export function analyzeDiagramGraph(
 
   const runtimes = new Map<string, BlockRuntime>();
   for (const b of blocks) {
-    runtimes.set(b.id, createBlockRuntime(b, actualDt));
+    runtimes.set(b.id, createBlockRuntime(b, actualDt, lqrGainsMap));
   }
 
   // Track which controllers are directly fed by the outer summing point for valid 2-DOF weighting
@@ -1347,7 +1628,7 @@ export function analyzeDiagramGraph(
     let r = 1.0;
     for (const b of blocks) {
       if (SOURCE_KINDS.has(b.kind)) {
-        const val = evalSourceSignal(b, t);
+        const val = evalSourceSignal(b, t, totalT);
         nodeOutputs.set(b.id, val);
         if (b.id === sourceBlock?.id) r = val;
       }
@@ -1456,12 +1737,11 @@ export function analyzeDiagramGraph(
           solver,
           outerDirectBlockIds.has(b.id)
         );
-        rt.prevInput = inVal;
       }
     }
   }
 
-  // 6. Time-Domain Step Metrics
+  // 6. Time-Domain Step Metrics (supports delayed stepTime, negative steps, and non-step detection)
   const finalR = stepData[stepData.length - 1]?.r ?? 1.0;
   const targetRef =
     sourceBlock?.kind === 'constant_source'
@@ -1471,44 +1751,68 @@ export function analyzeDiagramGraph(
         : finalR;
   const isStepLike =
     !sourceBlock || sourceBlock.kind === 'step_input' || sourceBlock.kind === 'constant_source';
-  let peakValue = -Infinity;
-  let peakTime = 0;
-  for (const pt of stepData) {
-    if (pt.y > peakValue) {
+  const stepStartTime =
+    sourceBlock?.kind === 'step_input' ? (sourceBlock.params.stepTime ?? 0) : 0;
+  const postStepData = stepData.filter((pt) => pt.t >= stepStartTime - 1e-6);
+  const yInitial = postStepData[0]?.y ?? 0;
+  const deltaR = targetRef - yInitial;
+  const dir = Math.abs(deltaR) > 1e-6 ? Math.sign(deltaR) : 1;
+
+  let peakValue = postStepData[0]?.y ?? 0;
+  let peakTime = postStepData[0]?.t ?? 0;
+  let bestExcursion = -Infinity;
+  for (const pt of postStepData) {
+    const exc = isStepLike ? dir * (pt.y - yInitial) : Math.abs(pt.y);
+    if (exc > bestExcursion) {
+      bestExcursion = exc;
       peakValue = pt.y;
       peakTime = pt.t;
     }
   }
   const overshootPct =
-    isStepLike && Math.abs(targetRef) > 1e-4
-      ? Math.max(0, ((peakValue - targetRef) / Math.abs(targetRef)) * 100)
+    isStepLike && Math.abs(deltaR) > 1e-4
+      ? Math.max(0, ((dir * (peakValue - targetRef)) / Math.abs(deltaR)) * 100)
       : 0;
 
-  let t10 = 0;
-  let t90 = 0;
+  let t10 = stepStartTime;
+  let t90 = stepStartTime;
   let found10 = false;
   let found90 = false;
-  for (const pt of stepData) {
-    if (!found10 && pt.y >= 0.1 * targetRef) {
-      t10 = pt.t;
-      found10 = true;
-    }
-    if (!found90 && pt.y >= 0.9 * targetRef) {
-      t90 = pt.t;
-      found90 = true;
-      break;
+  if (isStepLike && Math.abs(deltaR) > 1e-4) {
+    const targetMag = Math.abs(deltaR);
+    for (let i = 0; i < postStepData.length; i++) {
+      const exc = dir * (postStepData[i].y - yInitial);
+      const prevExc = i > 0 ? dir * (postStepData[i - 1].y - yInitial) : 0;
+      const prevT = i > 0 ? postStepData[i - 1].t : postStepData[i].t;
+      if (!found10 && exc >= 0.1 * targetMag) {
+        const denom = exc - prevExc;
+        const f = i > 0 && Math.abs(denom) > 1e-9 ? (0.1 * targetMag - prevExc) / denom : 0;
+        t10 = prevT + Math.max(0, Math.min(1, f)) * (postStepData[i].t - prevT);
+        found10 = true;
+      }
+      if (!found90 && exc >= 0.9 * targetMag) {
+        const denom = exc - prevExc;
+        const f = i > 0 && Math.abs(denom) > 1e-9 ? (0.9 * targetMag - prevExc) / denom : 0;
+        t90 = prevT + Math.max(0, Math.min(1, f)) * (postStepData[i].t - prevT);
+        found90 = true;
+        break;
+      }
     }
   }
-  const riseTime = found90 ? Math.max(0.01, t90 - t10) : 0;
+  const riseTime = isStepLike && found90 ? Math.max(0.001, t90 - t10) : 0;
 
-  let settlingTime = stepData[stepData.length - 1]?.t ?? totalT;
-  const tol = 0.02 * Math.max(0.1, Math.abs(targetRef));
-  for (let i = stepData.length - 1; i >= 0; i--) {
-    if (Math.abs(stepData[i].y - targetRef) > tol) {
-      settlingTime = stepData[Math.min(stepData.length - 1, i + 1)].t;
-      break;
+  let settlingTime = postStepData[postStepData.length - 1]?.t ?? totalT;
+  const tol = 0.02 * Math.max(0.1, Math.abs(deltaR));
+  if (isStepLike || sourceBlock?.kind === 'doublet_input') {
+    for (let i = postStepData.length - 1; i >= 0; i--) {
+      if (Math.abs(postStepData[i].y - targetRef) > tol) {
+        settlingTime = postStepData[Math.min(postStepData.length - 1, i + 1)].t;
+        break;
+      }
+      if (i === 0) settlingTime = stepStartTime;
     }
-    if (i === 0) settlingTime = 0;
+  } else {
+    settlingTime = 0;
   }
 
   const finalY = stepData[stepData.length - 1]?.y ?? finalR;
@@ -1517,32 +1821,47 @@ export function analyzeDiagramGraph(
   // 7. Frequency Response & Poles
   const freqRes =
     isMultiLoop && sumBlock
-      ? computeMultiLoopFrequencyResponse(blocks, wires, sumBlock, sourceBlock?.id)
+      ? computeMultiLoopFrequencyResponse(
+          blocks,
+          wires,
+          sumBlock,
+          sourceBlock?.id,
+          lqrGainsMap,
+          openLoopNum,
+          openLoopDen
+        )
       : computeFrequencyResponse(openLoopNum, openLoopDen);
 
   const closedLoopPoles = findPolyRoots(closedLoopDen);
   const closedLoopZeros = findPolyRoots(closedLoopNum);
-  const isStable = closedLoopPoles.every((p) => p.re < -1e-5);
+  const maxRefMag = Math.max(1, ...stepData.map((pt) => Math.abs(pt.r)));
+  const divergedInTime = stepData.some(
+    (pt) => !Number.isFinite(pt.y) || (Math.abs(pt.y) >= 99.9 && maxRefMag < 25)
+  );
+  const isStable = closedLoopPoles.every((p) => p.re < -1e-5) && !divergedInTime;
 
-  let dampingRatio = 0.707;
-  let naturalFreq = 2.0;
-  const complexPole = closedLoopPoles.find((p) => Math.abs(p.im) > 1e-3);
-  if (complexPole) {
-    naturalFreq = Math.hypot(complexPole.re, complexPole.im);
-    dampingRatio = naturalFreq > 1e-6 ? -complexPole.re / naturalFreq : 1;
-  } else if (closedLoopPoles.length > 0) {
-    const dom = closedLoopPoles.reduce((a, b) => (a.re > b.re ? a : b));
-    naturalFreq = Math.abs(dom.re);
-    dampingRatio = 1.0;
+  let dampingRatio = 1.0;
+  let naturalFreq = 0;
+  if (closedLoopPoles.length > 0) {
+    // Dominant closed-loop pole is rightmost (max real part, tie-break smallest |im|)
+    const sortedPoles = [...closedLoopPoles].sort((a, b) => {
+      if (Math.abs(b.re - a.re) > 1e-4) return b.re - a.re;
+      return Math.abs(a.im) - Math.abs(b.im);
+    });
+    const dom = sortedPoles[0];
+    naturalFreq = Math.hypot(dom.re, dom.im);
+    dampingRatio = naturalFreq > 1e-6 ? -dom.re / naturalFreq : 1.0;
   }
 
-  const kp = pidBlock?.params.kp ?? 4.5;
-  const ki = pidBlock?.params.ki ?? 2.1;
-  const kd = pidBlock?.params.kd ?? 0.8;
-  const discrete = discretizePidTustin(kp, ki, kd, 0.001);
-
-  const plantTf = plantBlock ? getBlockTransferFunction(plantBlock) : { num: [1], den: [1, 2, 4] };
-  const sensorTf = sensorBlock ? getBlockTransferFunction(sensorBlock) : { num: [1], den: [1] };
+  const ctrlGains = pidBlock
+    ? (lqrGainsMap.get(pidBlock.id) ?? resolveControllerGains(pidBlock, plantTf))
+    : { kp: 1.0, ki: 0.0, kd: 0.0 };
+  const kp = ctrlGains.kp;
+  const ki = ctrlGains.ki;
+  const kd = ctrlGains.kd;
+  const ctrlTs =
+    pidBlock?.kind === 'digital_pid' ? Math.max(0.0005, pidBlock.params.sampleTime ?? 0.02) : 0.001;
+  const discrete = discretizePidTustin(kp, ki, kd, ctrlTs);
 
   const tEnd = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -1596,6 +1915,7 @@ export function analyzeDiagramGraph(
       effectivePlantNum: plantTf.num,
       effectivePlantDen: plantTf.den,
       effectiveSensorGain: sensorTf.num[0] / (sensorTf.den[0] || 1),
+      isStepLike,
       solveTimeMs: Math.max(0.05, Number((tEnd - tStart).toFixed(2))),
       stepCount: steps,
     },

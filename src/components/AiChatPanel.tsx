@@ -8,6 +8,7 @@ import {
   Warning16Regular,
   ErrorCircle16Regular,
 } from '@fluentui/react-icons';
+import { formatPhaseMargin } from '../engine/controlMath';
 import type { AiChatMessage, StabilityAnalysis } from '../types/control';
 
 interface AiChatPanelProps {
@@ -186,8 +187,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </span>
         <span className="font-mono-code text-[10.5px] whitespace-nowrap shrink-0">
           OS {analysis.overshootPct.toFixed(1)}% · PM{' '}
-          {analysis.phaseMarginDeg >= 0 ? '+' : ''}
-          {analysis.phaseMarginDeg.toFixed(0)}° ·{' '}
+          {formatPhaseMargin(analysis.phaseMarginDeg)} ·{' '}
           <span className={analysis.isStable ? 'text-[#107C10] font-semibold' : 'text-[#C42B1C] font-semibold'}>
             {analysis.isStable ? 'Stable' : 'Unstable'}
           </span>

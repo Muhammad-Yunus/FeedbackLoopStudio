@@ -23,6 +23,8 @@ import {
 } from './data/defaultDiagram';
 import {
   discretizeBiquadTustin,
+  formatMarginDb,
+  formatPhaseMargin,
   formatPoly,
   generateStm32CppCode,
   getBlockTransferFunction,
@@ -152,14 +154,28 @@ const COMPENSATOR_FILTER_KINDS = new Set<BlockKind>([
   'allpass_filter',
 ]);
 
+function scaleHilTelemetry(
+  u: number,
+  y: number,
+  uMin = -12.0,
+  uMax = 12.0
+): { pwmPct: number; adcVolts: number } {
+  const uSpan = Math.max(0.01, uMax - uMin);
+  const pwmNorm = Math.min(1, Math.max(0, (u - uMin) / uSpan));
+  const pwmPct = pwmNorm * 100;
+  const adcVolts = Math.min(3.3, Math.max(0, y));
+  return { pwmPct, adcVolts };
+}
+
 function buildHilPacketFromStep(
   seq: number,
   pt: { t: number; e: number; u: number; y: number },
   solveTimeMs: number,
-  stepCount = 1000
+  stepCount = 1000,
+  uMin = -12.0,
+  uMax = 12.0
 ): HilPacket {
-  const pwmPct = Math.min(100, Math.max(0, 50 + pt.u * 4.5));
-  const adcVolts = Math.min(3.3, Math.max(0, pt.y * 3.1));
+  const { pwmPct, adcVolts } = scaleHilTelemetry(pt.u, pt.y, uMin, uMax);
   const jitterUs = Math.max(
     1,
     Math.min(25, Math.round((solveTimeMs / Math.max(1, stepCount)) * 1000))
@@ -453,6 +469,20 @@ export default function App() {
     plantDen,
   ]);
 
+  // Derive active actuator bounds matching STM32 firmware PWM normalization
+  const { hilUMin, hilUMax } = useMemo(() => {
+    const satBlk = blocks.find(
+      (b) =>
+        b.kind === 'saturation' ||
+        b.kind === 'pwm_dac_out' ||
+        b.kind === 'integrator_antiwindup'
+    );
+    return {
+      hilUMin: satBlk?.params.satMin ?? -12.0,
+      hilUMax: satBlk?.params.satMax ?? 12.0,
+    };
+  }, [blocks]);
+
   // Derive real HIL telemetry from actual final simulation state
   const latestStepPt = analysis.stepData[analysis.stepData.length - 1] ?? {
     t: 0,
@@ -463,25 +493,29 @@ export default function App() {
   };
   const liveErrorVal = playbackErrorVal ?? analysis.steadyStateError;
 
-  const [hilTelemetry, setHilTelemetry] = useState(() => ({
-    adcVolts: Math.min(3.3, Math.max(0, latestStepPt.y * 3.1)),
-    pwmPct: Math.min(100, Math.max(0, 50 + latestStepPt.u * 4.5)),
-    jitterUs: Math.max(
-      1,
-      Math.min(
-        25,
-        Math.round(
-          (analysis.compiled.solveTimeMs / Math.max(1, analysis.compiled.stepCount)) * 1000
+  const [hilTelemetry, setHilTelemetry] = useState(() => {
+    const scaled = scaleHilTelemetry(latestStepPt.u, latestStepPt.y, hilUMin, hilUMax);
+    return {
+      adcVolts: scaled.adcVolts,
+      pwmPct: scaled.pwmPct,
+      jitterUs: Math.max(
+        1,
+        Math.min(
+          25,
+          Math.round(
+            (analysis.compiled.solveTimeMs / Math.max(1, analysis.compiled.stepCount)) * 1000
+          )
         )
-      )
-    ),
-  }));
+      ),
+    };
+  });
 
   useEffect(() => {
     if (!isSimulating) {
+      const scaled = scaleHilTelemetry(latestStepPt.u, latestStepPt.y, hilUMin, hilUMax);
       setHilTelemetry({
-        adcVolts: Math.min(3.3, Math.max(0, latestStepPt.y * 3.1)),
-        pwmPct: Math.min(100, Math.max(0, 50 + latestStepPt.u * 4.5)),
+        adcVolts: scaled.adcVolts,
+        pwmPct: scaled.pwmPct,
         jitterUs: Math.max(
           1,
           Math.min(
@@ -493,7 +527,7 @@ export default function App() {
         ),
       });
     }
-  }, [latestStepPt, analysis.compiled.solveTimeMs, analysis.compiled.stepCount, isSimulating]);
+  }, [latestStepPt, hilUMin, hilUMax, analysis.compiled.solveTimeMs, analysis.compiled.stepCount, isSimulating]);
 
   const [hilPackets, setHilPackets] = useState<HilPacket[]>([]);
 
@@ -519,7 +553,7 @@ export default function App() {
         id: 'init-3',
         timestamp: ts,
         level: 'INFO',
-        message: `Stability analysis: Gain Margin = ${analysis.gainMarginDb.toFixed(1)} dB, Phase Margin = ${analysis.phaseMarginDeg >= 0 ? '+' : ''}${analysis.phaseMarginDeg.toFixed(1)}° (${analysis.isStable ? 'Stable' : 'Unstable'}, OS = ${analysis.overshootPct.toFixed(1)}%)`,
+        message: `Stability analysis: Gain Margin = ${formatMarginDb(analysis.gainMarginDb)}, Phase Margin = ${formatPhaseMargin(analysis.phaseMarginDeg)} (${analysis.isStable ? 'Stable' : 'Unstable'}, OS = ${analysis.overshootPct.toFixed(1)}%)`,
       },
       {
         id: 'init-4',
@@ -766,7 +800,7 @@ export default function App() {
               executedBadges.push({
                 toolName: name,
                 label: 'Inspected Existing Design',
-                detail: `${workingBlocks.length} blocks · T(s) compiled · OS ${workingAnalysis.overshootPct.toFixed(1)}% · PM ${workingAnalysis.phaseMarginDeg.toFixed(1)}°`,
+                detail: `${workingBlocks.length} blocks · T(s) compiled · OS ${workingAnalysis.overshootPct.toFixed(1)}% · PM ${formatPhaseMargin(workingAnalysis.phaseMarginDeg)}`,
                 status: 'ok',
               });
               fnResponses.push({
@@ -1128,13 +1162,13 @@ export default function App() {
               setSimProgressPct(0);
               appendLog(
                 'AI',
-                `AI executed ${workingSolver} simulation (${workingSimTime.toFixed(1)}s): OS=${workingAnalysis.overshootPct.toFixed(1)}%, Ts=${workingAnalysis.settlingTime.toFixed(2)}s, PM=${workingAnalysis.phaseMarginDeg.toFixed(1)}°, ${workingAnalysis.isStable ? 'Stable' : 'Unstable'}`
+                `AI executed ${workingSolver} simulation (${workingSimTime.toFixed(1)}s): OS=${workingAnalysis.overshootPct.toFixed(1)}%, Ts=${workingAnalysis.settlingTime.toFixed(2)}s, PM=${formatPhaseMargin(workingAnalysis.phaseMarginDeg)}, ${workingAnalysis.isStable ? 'Stable' : 'Unstable'}`
               );
 
               executedBadges.push({
                 toolName: name,
                 label: `Simulated (${workingSolver}, ${workingSimTime.toFixed(1)}s)`,
-                detail: `OS ${workingAnalysis.overshootPct.toFixed(1)}% · Ts ${workingAnalysis.settlingTime.toFixed(2)}s · PM ${workingAnalysis.phaseMarginDeg.toFixed(1)}° · ${workingAnalysis.isStable ? 'Stable' : 'Unstable'}`,
+                detail: `OS ${workingAnalysis.overshootPct.toFixed(1)}% · Ts ${workingAnalysis.settlingTime.toFixed(2)}s · PM ${formatPhaseMargin(workingAnalysis.phaseMarginDeg)} · ${workingAnalysis.isStable ? 'Stable' : 'Unstable'}`,
                 status: workingAnalysis.isStable ? 'ok' : 'warn',
               });
 
@@ -1242,12 +1276,12 @@ export default function App() {
     const os = analysis.overshootPct;
     const pm = analysis.phaseMarginDeg;
     if (!analysis.isStable) {
-      return `System is unstable (RHP poles). Reduce Kp/Ki or add derivative damping (PM = ${pm.toFixed(1)}°).`;
+      return `System is unstable (RHP poles). Reduce Kp/Ki or add derivative damping (PM = ${formatPhaseMargin(pm)}).`;
     }
     if (os > 5.0) {
       return `Overshoot is ${os.toFixed(1)}%. Target is <5%. Proposing compensation:`;
     }
-    return `Overshoot is ${os.toFixed(1)}% (<5% target), Settling: ${analysis.settlingTime.toFixed(2)}s, PM: +${pm.toFixed(1)}°.`;
+    return `Overshoot is ${os.toFixed(1)}% (<5% target), Settling: ${analysis.settlingTime.toFixed(2)}s, PM: ${formatPhaseMargin(pm)}.`;
   }, [aiCustomSummary, analysis]);
 
   const targetControllerId = activeControllerBlock?.id ?? null;
@@ -1326,7 +1360,7 @@ export default function App() {
     );
     appendLog(
       'INFO',
-      `Stability updated: Overshoot = ${analysis.overshootPct.toFixed(1)}%, Settling = ${analysis.settlingTime.toFixed(2)}s, GM = ${analysis.gainMarginDb.toFixed(1)} dB, PM = +${analysis.phaseMarginDeg.toFixed(1)}°`
+      `Stability updated: Overshoot = ${analysis.overshootPct.toFixed(1)}%, Settling = ${analysis.settlingTime.toFixed(2)}s, GM = ${formatMarginDb(analysis.gainMarginDb)}, PM = ${formatPhaseMargin(analysis.phaseMarginDeg)}`
     );
     if (hilConnected) {
       void sendHilCommandToHardware(true, false);
@@ -1335,7 +1369,10 @@ export default function App() {
       const pkt = buildHilPacketFromStep(
         (hilPackets[0]?.seq ?? 300) + 100,
         latestStepPt,
-        analysis.compiled.solveTimeMs
+        analysis.compiled.solveTimeMs,
+        analysis.compiled.stepCount,
+        hilUMin,
+        hilUMax
       );
       setHilPackets((prev) => [pkt, ...prev.slice(0, 39)]);
       setHilStats((prev) => ({ ...prev, rxFrames: prev.rxFrames + 1 }));
@@ -1371,7 +1408,7 @@ export default function App() {
     );
     appendLog(
       'AI',
-      `${tuned.summary}: Kp=${tuned.kp.toFixed(2)}, Ki=${tuned.ki.toFixed(2)}, Kd=${tuned.kd.toFixed(2)} | OS=${tuned.metrics.overshootPct.toFixed(1)}%, Ts=${tuned.metrics.settlingTime.toFixed(2)}s, PM=+${tuned.metrics.phaseMarginDeg.toFixed(1)}°`
+      `${tuned.summary}: Kp=${tuned.kp.toFixed(2)}, Ki=${tuned.ki.toFixed(2)}, Kd=${tuned.kd.toFixed(2)} | OS=${tuned.metrics.overshootPct.toFixed(1)}%, Ts=${tuned.metrics.settlingTime.toFixed(2)}s, PM=${formatPhaseMargin(tuned.metrics.phaseMarginDeg)}`
     );
     if (hilMode === 'physical') {
       void sendHilCommandToHardware(true, false, {
@@ -1402,7 +1439,10 @@ export default function App() {
         const pkt = buildHilPacketFromStep(
           300 + tick * 20,
           pt,
-          analysis.compiled.solveTimeMs
+          analysis.compiled.solveTimeMs,
+          analysis.compiled.stepCount,
+          hilUMin,
+          hilUMax
         );
         setHilTelemetry({
           adcVolts: pkt.adcVolts,
@@ -1918,6 +1958,7 @@ export default function App() {
           showCopilotCard={showCopilotCard}
           onCloseCopilotCard={() => setShowCopilotCard(false)}
           aiRecommendationText={aiRecommendationText}
+          hilMode={hilMode}
           hilTelemetry={hilTelemetry}
         />
 

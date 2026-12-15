@@ -8,7 +8,7 @@ import {
   Flash16Regular,
   ShieldCheckmark16Regular,
 } from '@fluentui/react-icons';
-import { formatPoly, getBlockTransferFunction, parsePolyInput } from '../engine/controlMath';
+import { formatPoly, getBlockTransferFunction, parsePolyInput, solveLqrServoGains } from '../engine/controlMath';
 import type {
   BlockCatalogItem,
   DiagramBlock,
@@ -300,13 +300,16 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   const pidMiniCurvePath = (() => {
     const pts = stepData.slice(0, 140);
     if (pts.length < 2) return 'M 2 22 L 54 10';
+    const minY = Math.min(0, ...pts.map((p) => p.y));
     const maxY = Math.max(1.25, ...pts.map((p) => p.y));
+    const spanY = Math.max(1e-6, maxY - minY);
     const maxT = pts[pts.length - 1].t || 2.5;
     return pts
       .filter((_, idx) => idx % 3 === 0 || idx === pts.length - 1)
       .map((p, idx) => {
         const px = 2 + (p.t / maxT) * 52;
-        const py = 24 - Math.max(0, Math.min(1, p.y / maxY)) * 20;
+        const normY = Math.max(0, Math.min(1, (p.y - minY) / spanY));
+        const py = 24 - normY * 20;
         return `${idx === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`;
       })
       .join(' ');
@@ -1443,53 +1446,87 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             </div>
           )}
 
-          {/* LQR Q / R Weights */}
-          {selectedBlock.kind === 'lqr' && (
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-[10px] text-[#616161] mb-0.5">State Weight Q</label>
-                <input
-                  type="number"
-                  step="1"
-                  value={selectedBlock.params.lqrQ ?? 12}
-                  onChange={(e) => {
-                    const q = Math.max(0.5, Number(e.target.value) || 1);
-                    const r = selectedBlock.params.lqrR ?? 1;
-                    const s = Math.sqrt(q / r);
-                    onUpdateBlockParams(selectedBlock.id, {
-                      ...selectedBlock.params,
-                      lqrQ: q,
-                      kp: Number((2.2 * s).toFixed(2)),
-                      ki: Number((0.9 * s).toFixed(2)),
-                      kd: Number((0.75 * s).toFixed(2)),
-                    });
-                  }}
-                  className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
-                />
+          {/* LQR Q / R Weights (CARE Synthesis) */}
+          {selectedBlock.kind === 'lqr' && (() => {
+            const plantKinds = new Set([
+              'plant_tf',
+              'first_order',
+              'second_order',
+              'integrator',
+              'state_space',
+              'first_order_delay',
+              'dc_motor',
+              'mass_spring_damper',
+              'thermal_process',
+              'inverted_pendulum',
+              'rlc_circuit',
+              'actuator_valve',
+            ]);
+            const findConnectedPlant = () => {
+              const visited = new Set<string>([selectedBlock.id]);
+              const queue = [selectedBlock.id];
+              while (queue.length > 0) {
+                const curr = queue.shift()!;
+                for (const w of wires) {
+                  if (w.fromBlockId === curr && !visited.has(w.toBlockId)) {
+                    visited.add(w.toBlockId);
+                    const target = blocks.find((b) => b.id === w.toBlockId);
+                    if (target && plantKinds.has(target.kind)) return target;
+                    queue.push(w.toBlockId);
+                  }
+                }
+              }
+              return blocks.find((b) => plantKinds.has(b.kind));
+            };
+            const plantBlk = findConnectedPlant();
+            const plantTf = plantBlk ? getBlockTransferFunction(plantBlk) : { num: [1], den: [1, 2, 4] };
+            return (
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">State Weight Q</label>
+                  <input
+                    type="number"
+                    step="1"
+                    value={selectedBlock.params.lqrQ ?? 12}
+                    onChange={(e) => {
+                      const q = Math.max(0.5, Number(e.target.value) || 1);
+                      const r = selectedBlock.params.lqrR ?? 1;
+                      const gains = solveLqrServoGains(plantTf.num, plantTf.den, q, r);
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        lqrQ: q,
+                        kp: Number(gains.kp.toFixed(2)),
+                        ki: Number(gains.ki.toFixed(2)),
+                        kd: Number(gains.kd.toFixed(2)),
+                      });
+                    }}
+                    className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-[#616161] mb-0.5">Control Weight R</label>
+                  <input
+                    type="number"
+                    step="0.2"
+                    value={selectedBlock.params.lqrR ?? 1}
+                    onChange={(e) => {
+                      const r = Math.max(0.05, Number(e.target.value) || 1);
+                      const q = selectedBlock.params.lqrQ ?? 12;
+                      const gains = solveLqrServoGains(plantTf.num, plantTf.den, q, r);
+                      onUpdateBlockParams(selectedBlock.id, {
+                        ...selectedBlock.params,
+                        lqrR: r,
+                        kp: Number(gains.kp.toFixed(2)),
+                        ki: Number(gains.ki.toFixed(2)),
+                        kd: Number(gains.kd.toFixed(2)),
+                      });
+                    }}
+                    className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="block text-[10px] text-[#616161] mb-0.5">Control Weight R</label>
-                <input
-                  type="number"
-                  step="0.2"
-                  value={selectedBlock.params.lqrR ?? 1}
-                  onChange={(e) => {
-                    const r = Math.max(0.05, Number(e.target.value) || 1);
-                    const q = selectedBlock.params.lqrQ ?? 12;
-                    const s = Math.sqrt(q / r);
-                    onUpdateBlockParams(selectedBlock.id, {
-                      ...selectedBlock.params,
-                      lqrR: r,
-                      kp: Number((2.2 * s).toFixed(2)),
-                      ki: Number((0.9 * s).toFixed(2)),
-                      kd: Number((0.75 * s).toFixed(2)),
-                    });
-                  }}
-                  className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
-                />
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* First-Order & Second-Order */}
           {selectedBlock.kind === 'first_order' && (
@@ -1983,6 +2020,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
               >
                 <option value="+-">Negative Feedback (+ / −)</option>
                 <option value="++">Positive Feedback (+ / +)</option>
+                <option value="--">Dual Negation (− / −)</option>
               </select>
             </div>
           )}
