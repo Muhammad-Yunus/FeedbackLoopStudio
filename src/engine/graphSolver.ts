@@ -774,7 +774,7 @@ function reduceMultiLoopSymbolic(
   const blockMap = new Map(blocks.map((b) => [b.id, b]));
   const sumBlocks = blocks.filter((b) => b.kind === 'summing_point');
 
-  // Helper: compose series chain from startId up to (excluding) stopIds along non-sink path
+  // Helper: compose series chain from startId up to (excluding) stopIds along non-sink path, stopping at outputBlockId
   const collectChain = (startId: string, stopIds: Set<string>): DiagramBlock[] => {
     const res: DiagramBlock[] = [];
     const seen = new Set<string>();
@@ -782,9 +782,16 @@ function reduceMultiLoopSymbolic(
     while (curId && !seen.has(curId) && !stopIds.has(curId)) {
       seen.add(curId);
       const blk = blockMap.get(curId);
-      if (!blk || SINK_KINDS.has(blk.kind)) break;
+      if (!blk || SINK_KINDS.has(blk.kind) || blk.kind === 'sensor') break;
       res.push(blk);
-      const outs = wires.filter((w) => w.fromBlockId === curId && !SINK_KINDS.has(blockMap.get(w.toBlockId)?.kind ?? ''));
+      if (outputBlockId && curId === outputBlockId) break;
+      const outs = wires.filter(
+        (w) =>
+          w.fromBlockId === curId &&
+          !SINK_KINDS.has(blockMap.get(w.toBlockId)?.kind ?? '') &&
+          blockMap.get(w.toBlockId)?.kind !== 'sensor' &&
+          !(blockMap.get(w.toBlockId)?.kind === 'summing_point' && w.toPort === 'minus')
+      );
       const next = outs.find((w) => w.toPort === 'in') ?? outs[0];
       curId = next?.toBlockId;
     }
@@ -864,12 +871,14 @@ function reduceMultiLoopSymbolic(
       }
 
       // Open-loop return ratio L = Gctrl * Gplant * H
-      // Closed-loop T(s) = (Gctrl + Gff) * Gplant / (1 + Gctrl * Gplant * H)
+      // Closed-loop T(s) = ((Nc/Dc + Nf/Df) * (Np/Dp)) / (1 + L)
+      //                  = ((Nc*Df + Nf*Dc) * Np * Dh) / (Df * (Dc*Dp*Dh + Nc*Np*Nh))
       const openLoop = mulRat(mulRat(Gctrl, Gplant), H);
       const loopDen = polyAdd(openLoop.den, openLoop.num);
-      const combinedFwd = addRat(Gctrl, Gff);
-      const effNum = polyMul(mulRat(combinedFwd, Gplant).num, H.den);
-      const effDen = polyMul(combinedFwd.den, loopDen);
+      const ffDen = trimLeadingZeros(Gff.den);
+      const combinedNum = polyAdd(polyMul(Gctrl.num, ffDen), polyMul(Gff.num, Gctrl.den));
+      const effNum = polyMul(polyMul(combinedNum, Gplant.num), H.den);
+      const effDen = polyMul(ffDen, loopDen);
 
       return {
         forwardNum: mulRat(Gctrl, Gplant).num,
@@ -891,23 +900,34 @@ function reduceMultiLoopSymbolic(
     const innerOutWire = wires.find((w) => w.fromBlockId === innerSum.id);
     const fullInnerChain = innerOutWire ? collectChain(innerOutWire.toBlockId, stopAllSums) : [];
 
-    // Inner feedback
+    // Trace multi-block inner feedback backwards from innerSum
     const innerFbWire = wires.find(
-      (w) => w.toBlockId === innerSum.id && !outerCtrlChain.some((b) => b.id === w.fromBlockId) && w.fromBlockId !== outerSum.id
+      (w) =>
+        w.toBlockId === innerSum.id &&
+        !outerCtrlChain.some((b) => b.id === w.fromBlockId) &&
+        w.fromBlockId !== outerSum.id
     );
     let Hinner: Rat = { num: [1], den: [1] };
     let innerSplitIdx = fullInnerChain.length - 1;
     if (innerFbWire) {
-      const fbBlk = blockMap.get(innerFbWire.fromBlockId);
-      if (fbBlk && !fullInnerChain.some((b) => b.id === fbBlk.id)) {
-        Hinner = chainToRat([fbBlk]);
-        const takeoffIdx = fullInnerChain.findIndex((b) =>
-          wires.some((w) => w.fromBlockId === b.id && w.toBlockId === fbBlk.id)
-        );
-        if (takeoffIdx >= 0) innerSplitIdx = takeoffIdx;
-      } else {
-        const directIdx = fullInnerChain.findIndex((b) => b.id === innerFbWire.fromBlockId);
-        if (directIdx >= 0) innerSplitIdx = directIdx;
+      const innerFwdIds = new Set(fullInnerChain.map((b) => b.id));
+      const innerFbChain: DiagramBlock[] = [];
+      const seenFb = new Set<string>();
+      let curFbWire: DiagramWire | undefined = innerFbWire;
+      while (curFbWire && !seenFb.has(curFbWire.fromBlockId)) {
+        const srcBlk = blockMap.get(curFbWire.fromBlockId);
+        if (!srcBlk || srcBlk.id === innerSum.id || srcBlk.id === outerSum.id) break;
+        if (innerFwdIds.has(srcBlk.id)) {
+          const idx = fullInnerChain.findIndex((b) => b.id === srcBlk.id);
+          if (idx >= 0) innerSplitIdx = idx;
+          break;
+        }
+        seenFb.add(srcBlk.id);
+        innerFbChain.push(srcBlk);
+        curFbWire = wires.find((w) => w.toBlockId === srcBlk.id);
+      }
+      if (innerFbChain.length > 0) {
+        Hinner = chainToRat(innerFbChain.reverse());
       }
     }
 

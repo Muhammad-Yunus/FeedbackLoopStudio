@@ -365,7 +365,7 @@ export function getBlockTransferFunction(block: DiagramBlock): {
 
     case 'allpass_filter': {
       const wc = Math.max(0.05, p.cutoffFreq ?? 10);
-      return { num: [1, -wc], den: [1, wc], isNonlinear: false };
+      return { num: [-1, wc], den: [1, wc], isNonlinear: false };
     }
 
     case 'transport_delay': {

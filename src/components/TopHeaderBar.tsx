@@ -24,6 +24,7 @@ interface TopHeaderBarProps {
   onSaveProject: () => void;
   onImportProjectFile: (file: File) => void;
   onRunSimulation: () => void;
+  aiChatOpen?: boolean;
   onToggleAiAssistant: () => void;
   onAutoTune: (method: TuningMethod) => void;
   onDownloadCpp: () => void;
@@ -41,6 +42,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   onSaveProject,
   onImportProjectFile,
   onRunSimulation,
+  aiChatOpen = false,
   onToggleAiAssistant,
   onAutoTune,
   onDownloadCpp,
@@ -180,7 +182,11 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
         <button
           type="button"
           onClick={onToggleAiAssistant}
-          className="h-[29px] px-2.5 rounded-[4px] bg-white border border-[#D1D1D1] hover:bg-[#F5F5F5] active:bg-[#EBEBEB] text-[#242424] text-[12px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          className={`h-[29px] px-2.5 rounded-[4px] border text-[12px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+            aiChatOpen
+              ? 'bg-[#EBF3FC] border-[#0078D4] text-[#0078D4]'
+              : 'bg-white border-[#D1D1D1] hover:bg-[#F5F5F5] active:bg-[#EBEBEB] text-[#242424]'
+          }`}
         >
           <Sparkle16Regular className="w-3.5 h-3.5 text-[#0078D4]" />
           <span>AI Assistant</span>

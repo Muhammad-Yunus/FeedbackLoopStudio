@@ -336,7 +336,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
       className="relative flex-1 dot-grid-canvas overflow-hidden select-none"
     >
       {/* Top Canvas Toolbar Row (non-overlapping responsive layout) */}
-      <div className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+      <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-1.5 pointer-events-none">
         {/* Left: Disturbance & Robustness Controls */}
         <div
           onClick={(e) => e.stopPropagation()}
@@ -2079,11 +2079,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="5"
                     min="5"
                     max="95"
-                    value={Math.round((selectedBlock.params.dutyCycle ?? 0.5) * 100)}
+                    value={Math.round(selectedBlock.params.dutyCycle ?? 50)}
                     onChange={(e) =>
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        dutyCycle: Math.max(0.05, Math.min(0.95, (Number(e.target.value) || 50) / 100)),
+                        dutyCycle: Math.max(5, Math.min(95, Number(e.target.value) || 50)),
                       })
                     }
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"

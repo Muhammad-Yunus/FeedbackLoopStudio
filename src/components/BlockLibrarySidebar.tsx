@@ -301,6 +301,7 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
   onChangeBaudRate,
 }) => {
   const [search, setSearch] = useState('');
+  const [presetSearch, setPresetSearch] = useState('');
   const [openCategories, setOpenCategories] = useState<Record<string, boolean>>({
     Sources: true,
     'Continuous / Math': true,
@@ -338,6 +339,16 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
   }
 
   if (activeActivity === 'explorer') {
+    const filteredPresets = PROJECT_PRESETS.filter((preset) => {
+      const q = presetSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        preset.filename.toLowerCase().includes(q) ||
+        preset.description.toLowerCase().includes(q) ||
+        preset.blocks.some((b) => b.kind.toLowerCase().includes(q) || b.title.toLowerCase().includes(q))
+      );
+    });
+
     return (
       <aside className="w-[220px] bg-[#F8F8F8] border-r border-[#E0E0E0] flex flex-col shrink-0 overflow-hidden">
         <div className="h-[36px] px-3 flex items-center justify-between border-b border-[#EAEAEA]">
@@ -351,14 +362,32 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
             <ChevronDoubleLeft16Regular className="w-3.5 h-3.5" />
           </button>
         </div>
+        <div className="px-2.5 pt-2 pb-1.5 border-b border-[#EAEAEA]">
+          <div className="relative flex items-center">
+            <Search16Regular className="w-3.5 h-3.5 text-[#616161] absolute left-2 pointer-events-none" />
+            <input
+              type="text"
+              value={presetSearch}
+              onChange={(e) => setPresetSearch(e.target.value)}
+              placeholder="Filter 20 presets or blocks..."
+              aria-label="Filter preset projects"
+              className="w-full h-[28px] pl-7 pr-2 bg-white border border-[#D1D1D1] rounded-[4px] text-[12px] text-[#242424] placeholder:text-[#707070] focus:outline-none focus:border-[#0078D4]"
+            />
+          </div>
+        </div>
         <div className="flex-1 overflow-y-auto p-2.5 space-y-3">
           <div>
-            <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[#616161] mb-1.5 px-1">
-              <Folder20Regular className="w-4 h-4 text-[#0078D4]" />
-              <span>Workspace Projects</span>
+            <div className="flex items-center justify-between text-[11.5px] font-semibold text-[#616161] mb-1.5 px-1">
+              <div className="flex items-center gap-1.5">
+                <Folder20Regular className="w-4 h-4 text-[#0078D4]" />
+                <span>Workspace Projects</span>
+              </div>
+              <span className="font-mono-code text-[10.5px] text-[#616161]">
+                {filteredPresets.length}/{PROJECT_PRESETS.length}
+              </span>
             </div>
             <div className="space-y-1">
-              {PROJECT_PRESETS.map((preset) => {
+              {filteredPresets.map((preset) => {
                 const isSelected = preset.filename === activeProjectFilename;
                 return (
                   <button

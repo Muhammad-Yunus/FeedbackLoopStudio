@@ -5,6 +5,7 @@ import { BlockLibrarySidebar } from './components/BlockLibrarySidebar';
 import { DiagramCanvas } from './components/DiagramCanvas';
 import { BottomDockPanel } from './components/BottomDockPanel';
 import { RightInspectorPanel } from './components/RightInspectorPanel';
+import { AiChatPanel } from './components/AiChatPanel';
 import { StatusBar } from './components/StatusBar';
 import { NyquistModal } from './components/NyquistModal';
 import { AiAssistantModal } from './components/AiAssistantModal';
@@ -31,9 +32,17 @@ import {
   runRobustnessSweep,
   tuneWithRule,
 } from './engine/graphSolver';
+import {
+  normalizeAiBlocksAndWires,
+  sanitizeBlockParams,
+  serializeDiagramStateForAi,
+} from './engine/aiDiagramBuilder';
 import type {
   ActivityTabId,
+  AiChatMessage,
+  AiToolActionBadge,
   BlockCatalogItem,
+  BlockKind,
   BottomTabId,
   ConsoleLogEntry,
   CsdProjectFile,
@@ -50,6 +59,18 @@ interface DiagramSnapshot {
   blocks: DiagramBlock[];
   wires: DiagramWire[];
   projectFilename: string;
+}
+
+interface GeminiPart {
+  text?: string;
+  functionCall?: { id?: string; name?: string; args?: Record<string, unknown> };
+  functionResponse?: { id?: string; name: string; response: Record<string, unknown> };
+  [key: string]: unknown;
+}
+
+interface GeminiContent {
+  role: string;
+  parts: GeminiPart[];
 }
 
 const PID_TUNABLE_KINDS = new Set([
@@ -133,6 +154,23 @@ function buildHilPacketFromStep(
   };
 }
 
+function parseParamsJsonSafe(raw: unknown): Record<string, unknown> | undefined {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 export default function App() {
   const [projectFilename, setProjectFilename] = useState('Quad_Motor_HIL.csd');
   const [activeActivity, setActiveActivity] = useState<ActivityTabId>('canvas');
@@ -174,11 +212,17 @@ export default function App() {
   const [simProgressPct, setSimProgressPct] = useState(100);
   const [playbackErrorVal, setPlaybackErrorVal] = useState<number | null>(null);
 
-  // Modals & Co-Pilot card
+  // Modals, Co-Pilot card & AI Assistant Chat Panel
   const [showCopilotCard, setShowCopilotCard] = useState(true);
   const [aiCustomSummary, setAiCustomSummary] = useState<string | null>(null);
   const [nyquistOpen, setNyquistOpen] = useState(false);
   const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [aiMessages, setAiMessages] = useState<AiChatMessage[]>([]);
+  const [aiChatSending, setAiChatSending] = useState(false);
+  const [aiActiveToolStatus, setAiActiveToolStatus] = useState<string | null>(null);
+  const aiApiHistoryRef = useRef<GeminiContent[]>([]);
+
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [expandedPlotsOpen, setExpandedPlotsOpen] = useState(false);
@@ -200,6 +244,26 @@ export default function App() {
     () => analyzeDiagramGraph(blocks, wires, simTime, solver, disturbance),
     [blocks, wires, simTime, solver, disturbance]
   );
+
+  // Keep latest state ref synced for asynchronous AI tool execution loops
+  const liveStateRef = useRef({
+    blocks,
+    wires,
+    projectFilename,
+    solver,
+    simTime,
+    disturbance,
+    analysis,
+  });
+  liveStateRef.current = {
+    blocks,
+    wires,
+    projectFilename,
+    solver,
+    simTime,
+    disturbance,
+    analysis,
+  };
 
   // Genuine ±20% Plant Uncertainty Monte Carlo Envelope Sweep
   const robustnessResult = useMemo(
@@ -234,7 +298,7 @@ export default function App() {
       kp,
       ki,
       kd,
-      ts: discreteBlk?.params.sampleTime ?? (solver === 'Tustin' ? 0.001 : 0.001),
+      ts: discreteBlk?.params.sampleTime ?? 0.001,
       uMin: satBlk?.params.satMin ?? -12.0,
       uMax: satBlk?.params.satMax ?? 12.0,
       sensorGain: analysis.compiled.effectiveSensorGain,
@@ -247,7 +311,7 @@ export default function App() {
       plantDen,
       isMultiLoop: analysis.compiled.isMultiLoop,
     });
-  }, [blocks, kp, ki, kd, solver, analysis, projectFilename, plantNum, plantDen]);
+  }, [blocks, kp, ki, kd, analysis, projectFilename, plantNum, plantDen]);
 
   // Derive real HIL telemetry from actual final simulation state
   const latestStepPt = analysis.stepData[analysis.stepData.length - 1] ?? {
@@ -464,6 +528,535 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleUndo, handleRedo, handleSaveProject]);
 
+  // Multi-turn Agentic Gemini Chat Handler with real Diagram & Simulation Tool Execution
+  const handleSendAiChatMessage = useCallback(
+    async (userText: string) => {
+      const trimmed = userText.trim();
+      if (!trimmed || aiChatSending) return;
+
+      const userMsg: AiChatMessage = {
+        id: `usr-${Date.now()}`,
+        role: 'user',
+        text: trimmed,
+        timestamp: nowTimestamp(),
+      };
+      setAiMessages((prev) => [...prev, userMsg]);
+      setAiChatSending(true);
+      setAiActiveToolStatus('Thinking & analyzing control loop...');
+
+      const snapshotBefore = liveStateRef.current;
+      let workingBlocks = cloneBlocks(snapshotBefore.blocks);
+      let workingWires = cloneWires(snapshotBefore.wires);
+      let workingFilename = snapshotBefore.projectFilename;
+      let workingSolver = snapshotBefore.solver;
+      let workingSimTime = snapshotBefore.simTime;
+      let workingDisturbance = { ...snapshotBefore.disturbance };
+      let workingAnalysis = snapshotBefore.analysis;
+      let pushedUndoForTurn = false;
+
+      const ensureUndoSaved = () => {
+        if (!pushedUndoForTurn) {
+          setPastHistory((prev) => [
+            ...prev.slice(-49),
+            {
+              blocks: cloneBlocks(snapshotBefore.blocks),
+              wires: cloneWires(snapshotBefore.wires),
+              projectFilename: snapshotBefore.projectFilename,
+            },
+          ]);
+          setFutureHistory([]);
+          pushedUndoForTurn = true;
+        }
+      };
+
+      const sessionContents: GeminiContent[] = [
+        ...aiApiHistoryRef.current,
+        { role: 'user', parts: [{ text: trimmed }] },
+      ];
+      const executedBadges: AiToolActionBadge[] = [];
+
+      try {
+        let finalReplyText = '';
+
+        for (let step = 0; step < 6; step++) {
+          const resp = await fetch('/api/ai-chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: sessionContents,
+              diagramState: serializeDiagramStateForAi(
+                workingFilename,
+                workingBlocks,
+                workingWires,
+                workingSolver,
+                workingSimTime,
+                workingDisturbance,
+                workingAnalysis
+              ),
+            }),
+          });
+
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || `AI Assistant request failed (${resp.status}).`);
+          }
+
+          if (
+            data.candidateContent &&
+            Array.isArray(data.candidateContent.parts) &&
+            data.candidateContent.parts.length > 0
+          ) {
+            sessionContents.push(data.candidateContent as GeminiContent);
+          }
+
+          const calls = Array.isArray(data.functionCalls) ? data.functionCalls : [];
+          if (calls.length === 0) {
+            finalReplyText = typeof data.text === 'string' ? data.text : '';
+            break;
+          }
+
+          const fnResponses: GeminiPart[] = [];
+
+          for (const call of calls) {
+            const name = String(call.name ?? '');
+            const args = (call.args ?? {}) as Record<string, unknown>;
+
+            if (name === 'get_diagram_state') {
+              setAiActiveToolStatus('Inspecting schematic blocks & metrics...');
+              workingAnalysis = analyzeDiagramGraph(
+                workingBlocks,
+                workingWires,
+                workingSimTime,
+                workingSolver,
+                workingDisturbance
+              );
+              const stateJson = serializeDiagramStateForAi(
+                workingFilename,
+                workingBlocks,
+                workingWires,
+                workingSolver,
+                workingSimTime,
+                workingDisturbance,
+                workingAnalysis
+              );
+              executedBadges.push({
+                toolName: name,
+                label: 'Inspected Existing Design',
+                detail: `${workingBlocks.length} blocks · T(s) compiled · OS ${workingAnalysis.overshootPct.toFixed(1)}% · PM ${workingAnalysis.phaseMarginDeg.toFixed(1)}°`,
+                status: 'ok',
+              });
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: { state: stateJson },
+                },
+              });
+            } else if (name === 'design_control_diagram') {
+              setAiActiveToolStatus('Designing control block topology...');
+              const rawBlocksInput = Array.isArray(args.blocks)
+                ? args.blocks.map((b) => {
+                    const obj = (b ?? {}) as Record<string, unknown>;
+                    return {
+                      ...obj,
+                      params: parseParamsJsonSafe(obj.paramsJson) ?? parseParamsJsonSafe(obj.params),
+                    };
+                  })
+                : [];
+              const normalized = normalizeAiBlocksAndWires(rawBlocksInput, args.wires);
+              if (normalized.blocks.length === 0) {
+                executedBadges.push({
+                  toolName: name,
+                  label: 'Design Validation Failed',
+                  detail: normalized.warnings.join('; ') || 'No valid blocks constructed.',
+                  status: 'error',
+                });
+                fnResponses.push({
+                  functionResponse: {
+                    id: call.id,
+                    name,
+                    response: { ok: false, error: normalized.warnings.join('; ') || 'Invalid blocks' },
+                  },
+                });
+                continue;
+              }
+
+              ensureUndoSaved();
+              const nextNameRaw =
+                typeof args.projectFilename === 'string' && args.projectFilename.trim()
+                  ? args.projectFilename.trim()
+                  : 'AI_Control_Design.csd';
+              workingFilename = nextNameRaw.endsWith('.csd') ? nextNameRaw : `${nextNameRaw}.csd`;
+              workingBlocks = normalized.blocks;
+              workingWires = normalized.wires;
+              workingAnalysis = analyzeDiagramGraph(
+                workingBlocks,
+                workingWires,
+                workingSimTime,
+                workingSolver,
+                workingDisturbance
+              );
+
+              setProjectFilename(workingFilename);
+              setBlocks(workingBlocks);
+              setWires(workingWires);
+              setSelectedBlockId(null);
+              setBaselineAnalysis(null);
+              setAiCustomSummary(
+                typeof args.rationale === 'string' ? args.rationale : 'AI generated control loop.'
+              );
+              appendLog(
+                'AI',
+                `AI designed ${workingFilename} (${workingBlocks.length} blocks, ${workingWires.length} wires).`
+              );
+
+              executedBadges.push({
+                toolName: name,
+                label: `Designed ${workingFilename}`,
+                detail: `${workingBlocks.length} blocks · ${workingWires.length} wires${
+                  normalized.warnings.length > 0 ? ` (${normalized.warnings.length} warnings)` : ''
+                }`,
+                status: normalized.warnings.length > 0 ? 'warn' : 'ok',
+              });
+
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: {
+                    ok: true,
+                    warnings: normalized.warnings,
+                    state: serializeDiagramStateForAi(
+                      workingFilename,
+                      workingBlocks,
+                      workingWires,
+                      workingSolver,
+                      workingSimTime,
+                      workingDisturbance,
+                      workingAnalysis
+                    ),
+                  },
+                },
+              });
+            } else if (name === 'update_block_parameters') {
+              setAiActiveToolStatus('Updating controller & plant parameters...');
+              const updates = Array.isArray(args.updates) ? args.updates : [];
+              const updatedIds: string[] = [];
+              ensureUndoSaved();
+
+              workingBlocks = workingBlocks.map((blk) => {
+                const match = updates.find(
+                  (u) => (u as Record<string, unknown>)?.blockId === blk.id
+                ) as Record<string, unknown> | undefined;
+                if (!match) return blk;
+                const parsedParams =
+                  parseParamsJsonSafe(match.paramsJson) ?? parseParamsJsonSafe(match.params);
+                const nextTitle =
+                  typeof match.title === 'string' && match.title.trim()
+                    ? match.title.trim().slice(0, 32)
+                    : blk.title;
+                updatedIds.push(blk.id);
+                return {
+                  ...blk,
+                  title: nextTitle,
+                  params: sanitizeBlockParams(blk.kind, parsedParams, blk.params),
+                };
+              });
+
+              workingAnalysis = analyzeDiagramGraph(
+                workingBlocks,
+                workingWires,
+                workingSimTime,
+                workingSolver,
+                workingDisturbance
+              );
+              setBlocks(workingBlocks);
+              appendLog('AI', `AI updated block parameters on [${updatedIds.join(', ') || 'none'}].`);
+
+              executedBadges.push({
+                toolName: name,
+                label: 'Updated Parameters',
+                detail: updatedIds.length > 0 ? updatedIds.join(', ') : 'No matching block IDs',
+                status: updatedIds.length > 0 ? 'ok' : 'warn',
+              });
+
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: {
+                    ok: updatedIds.length > 0,
+                    updatedIds,
+                    state: serializeDiagramStateForAi(
+                      workingFilename,
+                      workingBlocks,
+                      workingWires,
+                      workingSolver,
+                      workingSimTime,
+                      workingDisturbance,
+                      workingAnalysis
+                    ),
+                  },
+                },
+              });
+            } else if (name === 'modify_blocks_or_wires') {
+              setAiActiveToolStatus('Modifying schematic blocks & wiring...');
+              ensureUndoSaved();
+              const rmBlocks = new Set(
+                Array.isArray(args.removeBlockIds) ? args.removeBlockIds.map(String) : []
+              );
+              const rmWires = new Set(
+                Array.isArray(args.removeWireIds) ? args.removeWireIds.map(String) : []
+              );
+
+              if (rmBlocks.size > 0) {
+                workingBlocks = workingBlocks.filter((b) => !rmBlocks.has(b.id));
+                workingWires = workingWires.filter(
+                  (w) => !rmBlocks.has(w.fromBlockId) && !rmBlocks.has(w.toBlockId)
+                );
+              }
+              if (rmWires.size > 0) {
+                workingWires = workingWires.filter((w) => !rmWires.has(w.id));
+              }
+
+              const addRawBlocks = Array.isArray(args.addBlocks)
+                ? args.addBlocks.map((b) => {
+                    const obj = (b ?? {}) as Record<string, unknown>;
+                    return {
+                      ...obj,
+                      params: parseParamsJsonSafe(obj.paramsJson) ?? parseParamsJsonSafe(obj.params),
+                    };
+                  })
+                : [];
+              const normalizedAdds = normalizeAiBlocksAndWires(addRawBlocks, []);
+              const existingIds = new Set(workingBlocks.map((b) => b.id));
+              const newlyAddedBlocks: DiagramBlock[] = [];
+              for (const ab of normalizedAdds.blocks) {
+                if (!existingIds.has(ab.id)) {
+                  existingIds.add(ab.id);
+                  newlyAddedBlocks.push(ab);
+                }
+              }
+              workingBlocks = [...workingBlocks, ...newlyAddedBlocks];
+
+              const blockMapAfter = new Map(workingBlocks.map((b) => [b.id, b]));
+              const addWiresRaw = Array.isArray(args.addWires) ? args.addWires : [];
+              let addedWiresCount = 0;
+              for (const wObj of addWiresRaw) {
+                const w = (wObj ?? {}) as Record<string, unknown>;
+                const fromId = String(w.fromBlockId ?? '').trim();
+                const toId = String(w.toBlockId ?? '').trim();
+                const fromB = blockMapAfter.get(fromId);
+                const toB = blockMapAfter.get(toId);
+                if (fromB && toB && fromB.hasOutPort && toB.hasInPort && fromId !== toId) {
+                  workingWires.push({
+                    id: `ai-w-${Date.now().toString().slice(-4)}-${addedWiresCount}`,
+                    fromBlockId: fromId,
+                    fromPort: 'out',
+                    toBlockId: toId,
+                    toPort: toB.kind === 'summing_point' && w.toPort === 'minus' ? 'minus' : 'in',
+                    label: typeof w.label === 'string' ? w.label.slice(0, 18) : undefined,
+                  });
+                  addedWiresCount++;
+                }
+              }
+
+              workingAnalysis = analyzeDiagramGraph(
+                workingBlocks,
+                workingWires,
+                workingSimTime,
+                workingSolver,
+                workingDisturbance
+              );
+              setBlocks(workingBlocks);
+              setWires(workingWires);
+              appendLog(
+                'AI',
+                `AI modified schematic (+${newlyAddedBlocks.length}/-${rmBlocks.size} blocks, +${addedWiresCount}/-${rmWires.size} wires).`
+              );
+
+              executedBadges.push({
+                toolName: name,
+                label: 'Modified Topology',
+                detail: `+${newlyAddedBlocks.length}/-${rmBlocks.size} blocks · +${addedWiresCount}/-${rmWires.size} wires`,
+                status: 'ok',
+              });
+
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: {
+                    ok: true,
+                    state: serializeDiagramStateForAi(
+                      workingFilename,
+                      workingBlocks,
+                      workingWires,
+                      workingSolver,
+                      workingSimTime,
+                      workingDisturbance,
+                      workingAnalysis
+                    ),
+                  },
+                },
+              });
+            } else if (name === 'run_simulation_and_evaluate') {
+              setAiActiveToolStatus('Running deterministic ODE simulation...');
+              const validSolvers: SolverMethod[] = ['RK45', 'RK4', 'Tustin', 'Euler'];
+              if (typeof args.solver === 'string' && validSolvers.includes(args.solver as SolverMethod)) {
+                workingSolver = args.solver as SolverMethod;
+                setSolver(workingSolver);
+              }
+              if (typeof args.simTime === 'number' && Number.isFinite(args.simTime)) {
+                workingSimTime = Math.max(1, Math.min(20, args.simTime));
+                setSimTime(workingSimTime);
+              }
+              if (typeof args.disturbanceEnabled === 'boolean') {
+                workingDisturbance = {
+                  enabled: args.disturbanceEnabled,
+                  amplitude:
+                    typeof args.disturbanceAmp === 'number' && Number.isFinite(args.disturbanceAmp)
+                      ? args.disturbanceAmp
+                      : workingDisturbance.amplitude,
+                  time:
+                    typeof args.disturbanceTime === 'number' && Number.isFinite(args.disturbanceTime)
+                      ? Math.max(0, args.disturbanceTime)
+                      : workingDisturbance.time,
+                };
+                setDisturbance(workingDisturbance);
+              }
+
+              const validTuneRules: TuningMethod[] = [
+                'optimizer',
+                'ziegler_nichols',
+                'imc',
+                'cohen_coon',
+              ];
+              if (
+                typeof args.autoTuneRule === 'string' &&
+                validTuneRules.includes(args.autoTuneRule as TuningMethod)
+              ) {
+                ensureUndoSaved();
+                const tuned = tuneWithRule(
+                  workingBlocks,
+                  workingWires,
+                  workingSolver,
+                  args.autoTuneRule as TuningMethod
+                );
+                workingBlocks = workingBlocks.map((blk) =>
+                  PID_TUNABLE_KINDS.has(blk.kind)
+                    ? {
+                        ...blk,
+                        params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
+                      }
+                    : blk
+                );
+                setBlocks(workingBlocks);
+              }
+
+              workingAnalysis = analyzeDiagramGraph(
+                workingBlocks,
+                workingWires,
+                workingSimTime,
+                workingSolver,
+                workingDisturbance
+              );
+
+              // Trigger live playback telemetry highlight in console & status bar
+              setIsSimulating(true);
+              setSimProgressPct(0);
+              appendLog(
+                'AI',
+                `AI executed ${workingSolver} simulation (${workingSimTime.toFixed(1)}s): OS=${workingAnalysis.overshootPct.toFixed(1)}%, Ts=${workingAnalysis.settlingTime.toFixed(2)}s, PM=${workingAnalysis.phaseMarginDeg.toFixed(1)}°, ${workingAnalysis.isStable ? 'Stable' : 'Unstable'}`
+              );
+
+              executedBadges.push({
+                toolName: name,
+                label: `Simulated (${workingSolver}, ${workingSimTime.toFixed(1)}s)`,
+                detail: `OS ${workingAnalysis.overshootPct.toFixed(1)}% · Ts ${workingAnalysis.settlingTime.toFixed(2)}s · PM ${workingAnalysis.phaseMarginDeg.toFixed(1)}° · ${workingAnalysis.isStable ? 'Stable' : 'Unstable'}`,
+                status: workingAnalysis.isStable ? 'ok' : 'warn',
+              });
+
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: {
+                    ok: true,
+                    evaluation: serializeDiagramStateForAi(
+                      workingFilename,
+                      workingBlocks,
+                      workingWires,
+                      workingSolver,
+                      workingSimTime,
+                      workingDisturbance,
+                      workingAnalysis
+                    ),
+                  },
+                },
+              });
+            } else {
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: { error: `Unknown tool ${name}` },
+                },
+              });
+            }
+          }
+
+          sessionContents.push({ role: 'user', parts: fnResponses });
+        }
+
+        // Keep trimmed multi-turn context starting strictly on a clean user text turn
+        if (sessionContents.length > 16) {
+          const minStart = sessionContents.length - 16;
+          let startIdx = sessionContents.findIndex(
+            (c, idx) =>
+              idx >= minStart &&
+              c.role === 'user' &&
+              Array.isArray(c.parts) &&
+              typeof c.parts[0]?.text === 'string'
+          );
+          if (startIdx < 0) startIdx = sessionContents.length - 2;
+          aiApiHistoryRef.current = sessionContents.slice(Math.max(0, startIdx));
+        } else {
+          aiApiHistoryRef.current = sessionContents;
+        }
+
+        const assistantMsg: AiChatMessage = {
+          id: `ast-${Date.now()}`,
+          role: 'assistant',
+          text:
+            finalReplyText ||
+            'Aksi kontrol selesai dieksekusi dan metrik simulasi terbaru telah diperbarui pada panel kanan.',
+          timestamp: nowTimestamp(),
+          actions: executedBadges.length > 0 ? executedBadges : undefined,
+        };
+        setAiMessages((prev) => [...prev, assistantMsg]);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to reach AI Control Assistant.';
+        setAiMessages((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            role: 'assistant',
+            text: message,
+            timestamp: nowTimestamp(),
+            actions: executedBadges.length > 0 ? executedBadges : undefined,
+            isError: true,
+          },
+        ]);
+      } finally {
+        setAiChatSending(false);
+        setAiActiveToolStatus(null);
+      }
+    },
+    [aiChatSending, appendLog]
+  );
+
   // Computed AI recommendation text
   const aiRecommendationText = useMemo(() => {
     if (aiCustomSummary) return aiCustomSummary;
@@ -646,7 +1239,7 @@ export default function App() {
     const isCircle = item.kind === 'summing_point';
     const newBlk: DiagramBlock = {
       id: `${item.kind}-${Date.now().toString().slice(-4)}`,
-      kind: item.kind,
+      kind: item.kind as BlockKind,
       title: item.defaultTitle,
       x: nx,
       y: ny,
@@ -701,9 +1294,9 @@ export default function App() {
         onSaveProject={handleSaveProject}
         onImportProjectFile={handleImportProjectFile}
         onRunSimulation={handleRunSimulation}
+        aiChatOpen={aiChatOpen}
         onToggleAiAssistant={() => {
-          setShowCopilotCard(true);
-          setAiModalOpen(true);
+          setAiChatOpen((prev) => !prev);
         }}
         onAutoTune={handleAutoTune}
         onDownloadCpp={() => downloadTextFile('pid_stm32f405.cpp', generatedCppCode)}
@@ -714,7 +1307,7 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      {/* Middle 4-Column Workspace */}
+      {/* Middle Multi-Column Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Zone B: Far-Left Vertical Activity Bar */}
         <ActivityBar
@@ -856,6 +1449,23 @@ export default function App() {
           onCloseCopilotCard={() => setShowCopilotCard(false)}
           aiRecommendationText={aiRecommendationText}
           hilTelemetry={hilTelemetry}
+        />
+
+        {/* Docked Right AI Control Assistant Chat Panel */}
+        <AiChatPanel
+          open={aiChatOpen}
+          onClose={() => setAiChatOpen(false)}
+          messages={aiMessages}
+          isSending={aiChatSending}
+          activeToolStatus={aiActiveToolStatus}
+          onSendMessage={handleSendAiChatMessage}
+          onClearChat={() => {
+            setAiMessages([]);
+            aiApiHistoryRef.current = [];
+          }}
+          projectFilename={projectFilename}
+          blockCount={blocks.length}
+          analysis={analysis}
         />
       </div>
 

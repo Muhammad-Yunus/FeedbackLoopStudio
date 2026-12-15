@@ -343,3 +343,20 @@ export type ActivityTabId =
   | 'library'
   | 'plots'
   | 'hil';
+
+export interface AiToolActionBadge {
+  toolName: string;
+  label: string;
+  detail?: string;
+  status: 'ok' | 'warn' | 'error';
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  actions?: AiToolActionBadge[];
+  isError?: boolean;
+}
+
