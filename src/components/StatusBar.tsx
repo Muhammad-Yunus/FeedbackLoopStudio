@@ -1,8 +1,11 @@
 import React from 'react';
 
+import type { HilMode } from '../types/control';
+
 interface StatusBarProps {
   hilPortName: string;
   hilConnected: boolean;
+  hilMode: HilMode;
   isSimulating: boolean;
   simTime: number;
   simProgressPct: number;
@@ -15,6 +18,7 @@ interface StatusBarProps {
 export const StatusBar: React.FC<StatusBarProps> = ({
   hilPortName,
   hilConnected,
+  hilMode,
   isSimulating,
   simTime,
   simProgressPct,
@@ -23,14 +27,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   zoomPct,
   onResetZoom,
 }) => {
+  const hilStatusLabel =
+    hilMode === 'physical'
+      ? `Physical USB-CDC: ${hilPortName} (STM32F405)`
+      : hilConnected
+        ? `Sim HIL Loopback: ${hilPortName} (COBS+CRC16)`
+        : 'HIL: Offline (Host Solver)';
+
   return (
     <footer className="h-[24px] bg-[#F3F3F3] border-t border-[#E0E0E0] px-3 flex items-center justify-between text-[11px] text-[#616161] shrink-0 select-none z-30 tabular-nums">
       <div className="flex items-center gap-2.5 min-w-0">
-        <span className="truncate">
-          {hilConnected
-            ? `Connected: ${hilPortName} (STM32F405)`
-            : 'HIL: Disconnected (Host Solver)'}
-        </span>
+        <span className="truncate">{hilStatusLabel}</span>
         <span className="text-[#C8C8C8]">|</span>
         <span className="whitespace-nowrap">
           {isSimulating ? `Sim: Running (${simTime.toFixed(1)}s)` : 'Sim: Ready (Idle)'}

@@ -320,6 +320,17 @@ export interface HilPacket {
   crcHex: string;
 }
 
+export type HilSerialPacket = HilPacket;
+
+export type HilMode = 'physical' | 'simulated' | 'offline';
+
+export interface HilTransportStats {
+  mode: HilMode;
+  rxFrames: number;
+  txFrames: number;
+  crcErrors: number;
+}
+
 export interface CsdProjectFile {
   format: 'feedback-loop-studio-csd';
   version: string;

@@ -792,22 +792,74 @@ export function computeCrc16(bytes: number[]): string {
   return `0x${crc.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
+export interface CppCompensatorSection {
+  title: string;
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+/**
+ * Exact Tustin bilinear discretization for any 1st/2nd-order transfer function block
+ * into a normalized Direct Form II Transposed Biquad IIR section.
+ */
+export function discretizeBiquadTustin(
+  numRaw: number[],
+  denRaw: number[],
+  ts: number
+): { b0: number; b1: number; b2: number; a1: number; a2: number } {
+  const safeTs = Math.max(0.0001, ts);
+  const c = 2.0 / safeTs;
+  const n = trimLeadingZeros(numRaw);
+  const d = trimLeadingZeros(denRaw);
+
+  const n2 = n.length >= 3 ? n[n.length - 3] : 0;
+  const n1 = n.length >= 2 ? n[n.length - 2] : 0;
+  const n0 = n.length >= 1 ? n[n.length - 1] : 1;
+
+  const d2 = d.length >= 3 ? d[d.length - 3] : 0;
+  const d1 = d.length >= 2 ? d[d.length - 2] : 0;
+  const d0 = d.length >= 1 ? d[d.length - 1] : 1;
+
+  const b0Raw = n2 * c * c + n1 * c + n0;
+  const b1Raw = 2 * n0 - 2 * n2 * c * c;
+  const b2Raw = n2 * c * c - n1 * c + n0;
+
+  const a0Raw = d2 * c * c + d1 * c + d0;
+  const a1Raw = 2 * d0 - 2 * d2 * c * c;
+  const a2Raw = d2 * c * c - d1 * c + d0;
+  const norm = Math.abs(a0Raw) > 1e-12 ? a0Raw : 1;
+
+  return {
+    b0: b0Raw / norm,
+    b1: b1Raw / norm,
+    b2: b2Raw / norm,
+    a1: a1Raw / norm,
+    a2: a2Raw / norm,
+  };
+}
+
 export interface CppCodegenContext {
   kp: number;
   ki: number;
   kd: number;
   ts?: number;
+  baudRate?: number;
   uMin?: number;
   uMax?: number;
   sensorGain?: number;
   ffGain?: number;
   filterN?: number;
+  setpoint?: number;
   projectFilename?: string;
   closedLoopNum?: number[];
   closedLoopDen?: number[];
   plantNum?: number[];
   plantDen?: number[];
   isMultiLoop?: boolean;
+  compensators?: CppCompensatorSection[];
 }
 
 export function generateStm32CppCode(ctx: CppCodegenContext): string {
@@ -815,11 +867,14 @@ export function generateStm32CppCode(ctx: CppCodegenContext): string {
   const ki = ctx.ki;
   const kd = ctx.kd;
   const ts = Math.max(0.0001, ctx.ts ?? 0.001);
+  const baudRate = ctx.baudRate ?? 115200;
   const uMin = ctx.uMin ?? -12.0;
   const uMax = ctx.uMax ?? 12.0;
   const sensorGain = ctx.sensorGain ?? 1.0;
   const ffGain = ctx.ffGain ?? 0.0;
   const filterN = Math.max(5.0, ctx.filterN ?? 80.0);
+  const setpoint = ctx.setpoint ?? 1.0;
+  const comps = ctx.compensators ?? [];
   const { num, den } = discretizePidTustin(kp, ki, kd, ts);
   const plantStr =
     ctx.plantNum && ctx.plantDen
@@ -830,19 +885,37 @@ export function generateStm32CppCode(ctx: CppCodegenContext): string {
       ? `(${formatPoly(ctx.closedLoopNum)}) / (${formatPoly(ctx.closedLoopDen)})`
       : 'Closed-Loop Transfer Function';
 
+  const biquadEntries =
+    comps.length > 0
+      ? comps
+          .map(
+            (c) =>
+              `  { ${c.b0.toFixed(6)}f, ${c.b1.toFixed(6)}f, ${c.b2.toFixed(6)}f, ${c.a1.toFixed(6)}f, ${c.a2.toFixed(6)}f, 0.0f, 0.0f }, // ${c.title}`
+          )
+          .join('\n')
+      : '  { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f } // Unity pass-through';
+
+  const arrPeriod = Math.max(99, Math.round(84000000 * ts / 84) - 1);
+
   return `/**
- * Feedback Loop Studio — Generated STM32F405 HAL Control Firmware (C++17)
- * Project   : ${ctx.projectFilename ?? 'Quad_Motor_HIL.csd'}${ctx.isMultiLoop ? ' (Multi-Loop / Feedforward)' : ''}
- * Plant G(s): ${plantStr}
- * Loop  T(s): ${clStr}
- * Sample Fs : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s)
- * Gains     : Kp = ${kp.toFixed(3)}, Ki = ${ki.toFixed(3)}, Kd = ${kd.toFixed(3)}, N = ${filterN.toFixed(1)} rad/s
- * Tustin IIR: b = [${num.map((v) => v.toFixed(6)).join(', ')}], a = [${den.map((v) => v.toFixed(6)).join(', ')}]
+ * Feedback Loop Studio — Production STM32F405 HAL HIL Firmware (C++17)
+ * Project     : ${ctx.projectFilename ?? 'Quad_Motor_HIL.csd'}${ctx.isMultiLoop ? ' (Multi-Loop / Feedforward)' : ''}
+ * Plant G(s)  : ${plantStr}
+ * Loop  T(s)  : ${clStr}
+ * Sample Fs   : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s), UART2 @ ${baudRate} bps
+ * Gains       : Kp = ${kp.toFixed(3)}, Ki = ${ki.toFixed(3)}, Kd = ${kd.toFixed(3)}, N = ${filterN.toFixed(1)} rad/s
+ * Tustin IIR  : b = [${num.map((v) => v.toFixed(6)).join(', ')}], a = [${den.map((v) => v.toFixed(6)).join(', ')}]
+ * Compensators: ${comps.length} Biquad IIR stage(s)
+ * Wire Codec  : COBS (0x00 delimiter) + CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)
+ *
+ * CubeMX note: Compiles standalone out-of-the-box. If integrating into an existing
+ * CubeMX main.c with peripheral init already defined, compile with -DHIL_EXTERNAL_PERIPH_INIT.
  */
 #include "stm32f4xx_hal.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace feedback_loop {
 
@@ -858,48 +931,61 @@ struct ControlConfig {
   float out_max;
 };
 
+struct BiquadFilter {
+  float b0, b1, b2, a1, a2;
+  float z1, z2;
+
+  float process(float x) noexcept {
+    const float y = (b0 * x) + z1;
+    z1 = (b1 * x) - (a1 * y) + z2;
+    z2 = (b2 * x) - (a2 * y);
+    return y;
+  }
+
+  void reset() noexcept {
+    z1 = 0.0f;
+    z2 = 0.0f;
+  }
+};
+
 class DiscretePidController {
  public:
   explicit constexpr DiscretePidController(const ControlConfig& cfg)
-      : cfg_(cfg),
-        i_acc_(0.0f),
-        d_state_(0.0f),
-        prev_err_(0.0f),
-        prev_meas_(0.0f) {}
+      : cfg_(cfg), i_acc_(0.0f), d_state_(0.0f), prev_err_(0.0f) {}
 
   void reset() noexcept {
     i_acc_ = 0.0f;
     d_state_ = 0.0f;
     prev_err_ = 0.0f;
-    prev_meas_ = 0.0f;
   }
 
-  // Bilinear (Tustin) step with filtered derivative & conditional anti-windup
-  float step(float setpoint_r, float y_meas_raw) noexcept {
+  void set_gains(float kp, float ki, float kd, float ff_gain) noexcept {
+    cfg_.kp = kp;
+    cfg_.ki = ki;
+    cfg_.kd = kd;
+    cfg_.ff_gain = ff_gain;
+  }
+
+  float step(float setpoint_r, float y_meas_raw, float* err_out) noexcept {
     const float y_fb = y_meas_raw * cfg_.sensor_gain;
     const float err = setpoint_r - y_fb;
+    if (err_out) *err_out = err;
 
-    // Tustin trapezoidal integral increment
     const float i_next = i_acc_ + 0.5f * cfg_.ki * cfg_.ts * (err + prev_err_);
-
-    // Exact ZOH exponential low-pass filtered derivative on error
     const float alpha = 1.0f - std::exp(-cfg_.filter_n * cfg_.ts);
     d_state_ += (err - d_state_) * alpha;
     const float d_term = cfg_.kd * cfg_.filter_n * (err - d_state_);
 
-    // Optional feedforward term from reference R(s)
     const float u_ff = cfg_.ff_gain * setpoint_r;
     const float u_unsat = (cfg_.kp * err) + i_next + d_term + u_ff;
     const float u_sat = std::clamp(u_unsat, cfg_.out_min, cfg_.out_max);
 
-    // Conditional integration clamping prevents windup on actuator saturation
     if (!((u_unsat > cfg_.out_max && err > 0.0f) ||
           (u_unsat < cfg_.out_min && err < 0.0f))) {
       i_acc_ = i_next;
     }
 
     prev_err_ = err;
-    prev_meas_ = y_fb;
     return u_sat;
   }
 
@@ -908,7 +994,6 @@ class DiscretePidController {
   float i_acc_;
   float d_state_;
   float prev_err_;
-  float prev_meas_;
 };
 
 static inline uint16_t crc16_ccitt(const uint8_t* data, uint16_t len) noexcept {
@@ -923,6 +1008,80 @@ static inline uint16_t crc16_ccitt(const uint8_t* data, uint16_t len) noexcept {
   return crc;
 }
 
+static inline uint16_t cobs_encode(const uint8_t* in, uint16_t len, uint8_t* out) noexcept {
+  uint16_t read_idx = 0, write_idx = 1, code_idx = 0;
+  uint8_t code = 1;
+  while (read_idx < len) {
+    if (in[read_idx] == 0) {
+      out[code_idx] = code;
+      code_idx = write_idx++;
+      code = 1;
+    } else {
+      out[write_idx++] = in[read_idx];
+      if (++code == 0xFFu) {
+        out[code_idx] = code;
+        code_idx = write_idx++;
+        code = 1;
+      }
+    }
+    ++read_idx;
+  }
+  out[code_idx] = code;
+  out[write_idx++] = 0x00u;  // Frame delimiter
+  return write_idx;
+}
+
+static inline uint16_t cobs_decode(const uint8_t* in, uint16_t len, uint8_t* out) noexcept {
+  uint16_t read_idx = 0, write_idx = 0;
+  while (read_idx < len) {
+    const uint8_t code = in[read_idx++];
+    if (code == 0) return 0;
+    for (uint8_t i = 1; i < code; ++i) {
+      if (read_idx >= len || in[read_idx] == 0) return 0;
+      out[write_idx++] = in[read_idx++];
+    }
+    if (code < 0xFFu && read_idx < len) {
+      out[write_idx++] = 0;
+    }
+  }
+  return write_idx;
+}
+
+static inline void write_u16_le(uint8_t* dst, uint16_t v) noexcept {
+  dst[0] = static_cast<uint8_t>(v & 0xFFu);
+  dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+static inline void write_u32_le(uint8_t* dst, uint32_t v) noexcept {
+  dst[0] = static_cast<uint8_t>(v & 0xFFu);
+  dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+  dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+  dst[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+static inline void write_f32_le(uint8_t* dst, float f) noexcept {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &f, sizeof(bits));
+  write_u32_le(dst, bits);
+}
+
+static inline float read_f32_le(const uint8_t* src) noexcept {
+  const uint32_t bits = static_cast<uint32_t>(src[0]) |
+                        (static_cast<uint32_t>(src[1]) << 8u) |
+                        (static_cast<uint32_t>(src[2]) << 16u) |
+                        (static_cast<uint32_t>(src[3]) << 24u);
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+static inline uint16_t read_u16_le(const uint8_t* src) noexcept {
+  return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8u);
+}
+
+constexpr uint8_t HIL_MSG_TELEMETRY = 0x01u;
+constexpr uint8_t HIL_MSG_COMMAND   = 0x02u;
+
 static DiscretePidController g_controller({
   .kp = ${kp.toFixed(4)}f,
   .ki = ${ki.toFixed(4)}f,
@@ -935,29 +1094,212 @@ static DiscretePidController g_controller({
   .out_max = ${uMax.toFixed(3)}f
 });
 
+static BiquadFilter g_compensators[] = {
+${biquadEntries}
+};
+constexpr uint32_t kNumCompensators = sizeof(g_compensators) / sizeof(g_compensators[0]);
+
+struct TelemetrySnapshot {
+  uint16_t seq;
+  uint32_t t_ms;
+  float err;
+  float u;
+  float y;
+  uint16_t pwm_permille;
+  uint16_t adc_mv;
+  uint16_t jitter_us;
+};
+
 }  // namespace feedback_loop
 
+#ifndef HIL_EXTERNAL_PERIPH_INIT
+ADC_HandleTypeDef hadc1;
+TIM_HandleTypeDef htim1;
+TIM_HandleTypeDef htim2;
+UART_HandleTypeDef huart2;
+#else
 extern ADC_HandleTypeDef hadc1;
-extern TIM_HandleTypeDef htim1;  // PWM actuator output
-extern TIM_HandleTypeDef htim2;  // Fixed-rate control loop interrupt
-extern volatile float g_setpoint_r;
-extern volatile float g_last_control_u;
+extern TIM_HandleTypeDef htim1;
+extern TIM_HandleTypeDef htim2;
+extern UART_HandleTypeDef huart2;
+#endif
+
+volatile float g_setpoint_r = ${setpoint.toFixed(4)}f;
+volatile float g_last_control_u = 0.0f;
+volatile uint8_t g_run_enable = 1u;
+volatile uint8_t g_tx_ready = 0u;
+static feedback_loop::TelemetrySnapshot g_tx_snapshot = {};
+static uint8_t g_uart_rx_byte = 0u;
+static uint8_t g_uart_rx_buf[64] = {};
+static uint16_t g_uart_rx_len = 0u;
+
+static void hil_handle_rx_frame(const uint8_t* raw, uint16_t len) noexcept {
+  // Expected HIL_MSG_COMMAND payload length = 24 bytes
+  if (len != 24u || raw[0] != feedback_loop::HIL_MSG_COMMAND) return;
+  const uint16_t rx_crc = feedback_loop::read_u16_le(&raw[22]);
+  if (feedback_loop::crc16_ccitt(raw, 22u) != rx_crc) return;
+
+  const float sp  = feedback_loop::read_f32_le(&raw[1]);
+  const float kp  = feedback_loop::read_f32_le(&raw[5]);
+  const float ki  = feedback_loop::read_f32_le(&raw[9]);
+  const float kd  = feedback_loop::read_f32_le(&raw[13]);
+  const float ff  = feedback_loop::read_f32_le(&raw[17]);
+  const uint8_t flags = raw[21];
+
+  if (std::isfinite(sp) && std::isfinite(kp) && std::isfinite(ki) && std::isfinite(kd)) {
+    g_setpoint_r = sp;
+    feedback_loop::g_controller.set_gains(kp, ki, kd, std::isfinite(ff) ? ff : 0.0f);
+    g_run_enable = (flags & 0x01u) ? 1u : 0u;
+    if (flags & 0x02u) {
+      feedback_loop::g_controller.reset();
+      for (uint32_t i = 0; i < feedback_loop::kNumCompensators; ++i) {
+        feedback_loop::g_compensators[i].reset();
+      }
+    }
+  }
+}
+
+extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef* huart) {
+  if (huart->Instance == huart2.Instance) {
+    if (g_uart_rx_byte == 0x00u) {
+      if (g_uart_rx_len > 0u) {
+        uint8_t decoded[48] = {};
+        const uint16_t dlen = feedback_loop::cobs_decode(g_uart_rx_buf, g_uart_rx_len, decoded);
+        if (dlen > 0u) hil_handle_rx_frame(decoded, dlen);
+        g_uart_rx_len = 0u;
+      }
+    } else if (g_uart_rx_len < sizeof(g_uart_rx_buf)) {
+      g_uart_rx_buf[g_uart_rx_len++] = g_uart_rx_byte;
+    } else {
+      g_uart_rx_len = 0u;
+    }
+    HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1u);
+  }
+}
+
+static void hil_send_telemetry(const feedback_loop::TelemetrySnapshot& snap) noexcept {
+  uint8_t raw[27] = {};
+  raw[0] = feedback_loop::HIL_MSG_TELEMETRY;
+  feedback_loop::write_u16_le(&raw[1], snap.seq);
+  feedback_loop::write_u32_le(&raw[3], snap.t_ms);
+  feedback_loop::write_f32_le(&raw[7], snap.err);
+  feedback_loop::write_f32_le(&raw[11], snap.u);
+  feedback_loop::write_f32_le(&raw[15], snap.y);
+  feedback_loop::write_u16_le(&raw[19], snap.pwm_permille);
+  feedback_loop::write_u16_le(&raw[21], snap.adc_mv);
+  feedback_loop::write_u16_le(&raw[23], snap.jitter_us);
+  const uint16_t crc = feedback_loop::crc16_ccitt(raw, 25u);
+  feedback_loop::write_u16_le(&raw[25], crc);
+
+  uint8_t encoded[36] = {};
+  const uint16_t enc_len = feedback_loop::cobs_encode(raw, 27u, encoded);
+  HAL_UART_Transmit(&huart2, encoded, enc_len, 5u);
+}
 
 extern "C" void TIM2_IRQHandler(void) {
   if (__HAL_TIM_GET_FLAG(&htim2, TIM_FLAG_UPDATE) != RESET &&
       __HAL_TIM_GET_IT_SOURCE(&htim2, TIM_IT_UPDATE) != RESET) {
     __HAL_TIM_CLEAR_IT(&htim2, TIM_IT_UPDATE);
+    const uint32_t cyc_start = DWT->CYCCNT;
+    static uint16_t seq = 0u;
 
-    const float y_adc = (static_cast<float>(HAL_ADC_GetValue(&hadc1)) * 3.3f) / 4095.0f;
-    const float u_cmd = feedback_loop::g_controller.step(g_setpoint_r, y_adc);
+    const uint32_t adc_raw = HAL_ADC_GetValue(&hadc1);
+    const float y_adc = (static_cast<float>(adc_raw) * 3.3f) / 4095.0f;
+
+    float err = 0.0f;
+    float u_cmd = 0.0f;
+    if (g_run_enable) {
+      u_cmd = feedback_loop::g_controller.step(g_setpoint_r, y_adc, &err);
+      for (uint32_t i = 0; i < feedback_loop::kNumCompensators; ++i) {
+        u_cmd = feedback_loop::g_compensators[i].process(u_cmd);
+      }
+      u_cmd = std::clamp(u_cmd, ${uMin.toFixed(3)}f, ${uMax.toFixed(3)}f);
+    }
     g_last_control_u = u_cmd;
 
     const float u_span = ${Math.max(0.01, uMax - uMin).toFixed(3)}f;
     const float norm = std::clamp((u_cmd - (${uMin.toFixed(3)}f)) / u_span, 0.0f, 1.0f);
     const uint32_t arr = __HAL_TIM_GET_AUTORELOAD(&htim1);
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, static_cast<uint32_t>(norm * static_cast<float>(arr)));
+
+    const uint32_t cyc_elapsed = DWT->CYCCNT - cyc_start;
+    const uint16_t jitter_us = static_cast<uint16_t>(cyc_elapsed / (SystemCoreClock / 1000000u));
+
+    if (!g_tx_ready) {
+      g_tx_snapshot.seq = ++seq;
+      g_tx_snapshot.t_ms = HAL_GetTick();
+      g_tx_snapshot.err = err;
+      g_tx_snapshot.u = u_cmd;
+      g_tx_snapshot.y = y_adc;
+      g_tx_snapshot.pwm_permille = static_cast<uint16_t>(norm * 1000.0f);
+      g_tx_snapshot.adc_mv = static_cast<uint16_t>(y_adc * 1000.0f);
+      g_tx_snapshot.jitter_us = jitter_us;
+      g_tx_ready = 1u;
+    }
   }
-}`;
+}
+
+#ifndef HIL_EXTERNAL_PERIPH_INIT
+extern "C" void USART2_IRQHandler(void) { HAL_UART_IRQHandler(&huart2); }
+
+static void init_peripherals(void) {
+  HAL_Init();
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0u;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+  __HAL_RCC_USART2_CLK_ENABLE();
+  __HAL_RCC_ADC1_CLK_ENABLE();
+  __HAL_RCC_TIM1_CLK_ENABLE();
+  __HAL_RCC_TIM2_CLK_ENABLE();
+
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = ${baudRate}u;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  HAL_UART_Init(&huart2);
+  HAL_NVIC_SetPriority(USART2_IRQn, 1u, 0u);
+  HAL_NVIC_EnableIRQ(USART2_IRQn);
+
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 0u;
+  htim1.Init.Period = 4199u;  // 20 kHz PWM @ 84 MHz APB2
+  HAL_TIM_PWM_Init(&htim1);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 83u;  // 1 MHz timer clock @ 84 MHz APB1
+  htim2.Init.Period = ${arrPeriod}u;  // Exact Fs = ${(1.0 / ts).toFixed(0)} Hz control ISR
+  HAL_TIM_Base_Init(&htim2);
+  HAL_NVIC_SetPriority(TIM2_IRQn, 0u, 0u);
+  HAL_NVIC_EnableIRQ(TIM2_IRQn);
+  HAL_TIM_Base_Start_IT(&htim2);
+
+  hadc1.Instance = ADC1;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ContinuousConvMode = ENABLE;
+  HAL_ADC_Init(&hadc1);
+  HAL_ADC_Start(&hadc1);
+}
+
+int main(void) {
+  init_peripherals();
+  HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1u);
+
+  uint32_t last_tx_ms = 0u;
+  while (1) {
+    if (g_tx_ready && (HAL_GetTick() - last_tx_ms) >= 10u) {
+      last_tx_ms = HAL_GetTick();
+      feedback_loop::TelemetrySnapshot snap = g_tx_snapshot;
+      g_tx_ready = 0u;
+      hil_send_telemetry(snap);
+    }
+  }
+}
+#endif`;
 }
 
 export function parsePolyInput(str: string, fallback: number[]): number[] {

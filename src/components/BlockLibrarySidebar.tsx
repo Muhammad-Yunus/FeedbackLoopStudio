@@ -11,7 +11,14 @@ import {
   PlugConnected16Regular,
 } from '@fluentui/react-icons';
 import { BLOCK_CATALOG, PROJECT_PRESETS, type ProjectPreset } from '../data/defaultDiagram';
-import type { ActivityTabId, BlockCatalogItem, BlockCategory, DiagramBlock } from '../types/control';
+import type {
+  ActivityTabId,
+  BlockCatalogItem,
+  BlockCategory,
+  DiagramBlock,
+  HilMode,
+  HilTransportStats,
+} from '../types/control';
 
 interface BlockLibrarySidebarProps {
   collapsed: boolean;
@@ -23,9 +30,13 @@ interface BlockLibrarySidebarProps {
   blocks: DiagramBlock[];
   onSelectBlock: (blockId: string) => void;
   hilConnected: boolean;
+  hilMode: HilMode;
   hilPortName: string;
+  hilStats: HilTransportStats;
   onConnectWebSerial: () => void;
   onDisconnectWebSerial: () => void;
+  onToggleSimHil: () => void;
+  onSyncTuningToStm32: () => void;
   baudRate: number;
   onChangeBaudRate: (baud: number) => void;
 }
@@ -294,9 +305,13 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
   blocks,
   onSelectBlock,
   hilConnected,
+  hilMode,
   hilPortName,
+  hilStats,
   onConnectWebSerial,
   onDisconnectWebSerial,
+  onToggleSimHil,
+  onSyncTuningToStm32,
   baudRate,
   onChangeBaudRate,
 }) => {
@@ -458,8 +473,36 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
             </div>
             <div className="text-[11px] text-[#616161] space-y-1">
               <div>MCU Clock: 168 MHz Cortex-M4</div>
-              <div>Control Loop: TIM2 @ 1000 Hz</div>
+              <div>Codec: COBS (0x00) + CRC-16</div>
+              <div>
+                Mode:{' '}
+                <strong className={hilMode === 'physical' ? 'text-[#107C10]' : 'text-[#242424]'}>
+                  {hilMode === 'physical'
+                    ? 'Physical USB-CDC'
+                    : hilMode === 'simulated'
+                      ? 'Sim Loopback'
+                      : 'Offline'}
+                </strong>
+              </div>
               <div>Port: {hilPortName}</div>
+            </div>
+            <div className="grid grid-cols-3 gap-1 pt-1 text-center font-mono-code text-[10px] tabular-nums">
+              <div className="bg-[#FAFAFA] border border-[#EAEAEA] rounded px-1 py-1">
+                <div className="text-[#616161]">RX</div>
+                <div className="font-semibold text-[#242424]">{hilStats.rxFrames}</div>
+              </div>
+              <div className="bg-[#FAFAFA] border border-[#EAEAEA] rounded px-1 py-1">
+                <div className="text-[#616161]">TX</div>
+                <div className="font-semibold text-[#0078D4]">{hilStats.txFrames}</div>
+              </div>
+              <div className="bg-[#FAFAFA] border border-[#EAEAEA] rounded px-1 py-1">
+                <div className="text-[#616161]">CRC Err</div>
+                <div
+                  className={`font-semibold ${hilStats.crcErrors > 0 ? 'text-[#C42B1C]' : 'text-[#107C10]'}`}
+                >
+                  {hilStats.crcErrors}
+                </div>
+              </div>
             </div>
             <div className="pt-1">
               <label className="block text-[11px] font-semibold text-[#616161] mb-1">
@@ -468,7 +511,8 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
               <select
                 value={baudRate}
                 onChange={(e) => onChangeBaudRate(Number(e.target.value))}
-                className="w-full h-[28px] px-2 bg-white border border-[#D1D1D1] rounded-[4px] text-[12px] text-[#242424]"
+                disabled={hilMode === 'physical'}
+                className="w-full h-[28px] px-2 bg-white border border-[#D1D1D1] rounded-[4px] text-[12px] text-[#242424] disabled:opacity-60"
               >
                 <option value={115200}>115200 bps</option>
                 <option value={230400}>230400 bps</option>
@@ -478,19 +522,36 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
             </div>
             <button
               type="button"
-              onClick={hilConnected ? onDisconnectWebSerial : onConnectWebSerial}
-              className={`w-full h-[28px] rounded-[4px] text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                hilConnected
-                  ? 'bg-[#DFF6DD] text-[#107C10] border border-[#A7E0A5] hover:bg-[#CEEECC]'
+              onClick={hilMode === 'physical' ? onDisconnectWebSerial : onConnectWebSerial}
+              className={`w-full h-[28px] rounded-[4px] text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                hilMode === 'physical'
+                  ? 'bg-[#FDE7E9] text-[#C42B1C] border border-[#F2B8BD] hover:bg-[#FAD2D6]'
                   : 'bg-[#0078D4] text-white hover:bg-[#106EBE]'
               }`}
             >
               <PlugConnected16Regular className="w-3.5 h-3.5" />
-              <span>{hilConnected ? 'Pair Physical COM' : 'Reconnect HIL Stream'}</span>
+              <span>{hilMode === 'physical' ? 'Disconnect Physical COM' : 'Pair Physical COM'}</span>
             </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={!hilConnected}
+                onClick={onSyncTuningToStm32}
+                className="h-[26px] rounded-[4px] border border-[#B3D6F2] bg-[#EBF3FC] hover:bg-[#DCEBFA] disabled:opacity-45 text-[10.5px] font-semibold text-[#005A9E] cursor-pointer disabled:cursor-not-allowed"
+              >
+                Sync Gains
+              </button>
+              <button
+                type="button"
+                onClick={onToggleSimHil}
+                className="h-[26px] rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[10.5px] font-medium text-[#242424] cursor-pointer"
+              >
+                {hilMode === 'simulated' ? 'Stop Sim' : 'Sim Loop'}
+              </button>
+            </div>
           </div>
           <p className="text-[11px] text-[#616161] leading-relaxed">
-            Streams real-time ODE control signals (u, y, e, ADC voltage, PWM duty, CRC-16) over WebSerial USB-CDC or internal STM32F405 plant loop.
+            Streams real-time COBS-framed control packets (u, y, e, ADC mV, PWM %, DWT jitter, CRC-16) and accepts live setpoint/PID gain commands on STM32 USART2.
           </p>
         </div>
       </aside>

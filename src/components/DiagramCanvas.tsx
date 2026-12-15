@@ -14,6 +14,7 @@ import type {
   DiagramBlock,
   DiagramWire,
   DisturbanceConfig,
+  HilMode,
   SolverMethod,
   StepPoint,
 } from '../types/control';
@@ -36,6 +37,8 @@ interface DiagramCanvasProps {
   simTime: number;
   onChangeSimTime: (t: number) => void;
   hilConnected: boolean;
+  hilMode: HilMode;
+  hilPortName: string;
   baudRate: number;
   onToggleHilConnection: () => void;
   isSimulating: boolean;
@@ -98,6 +101,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   simTime,
   onChangeSimTime,
   hilConnected,
+  hilMode,
+  hilPortName,
   baudRate,
   onToggleHilConnection,
   isSimulating,
@@ -510,22 +515,34 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
           <button
             type="button"
             onClick={onToggleHilConnection}
-            title="Click to pair physical WebSerial COM port or toggle STM32 HIL stream"
+            title={
+              hilMode === 'physical'
+                ? `Physical STM32 connected on ${hilPortName} — click to disconnect`
+                : 'Click to pair physical STM32F405 via WebSerial USB-CDC'
+            }
             className={`h-[24px] px-2.5 rounded-full flex items-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-              hilConnected
+              hilMode === 'physical'
                 ? 'bg-[#DFF6DD] text-[#107C10] hover:bg-[#D1F0CE]'
-                : 'bg-[#F3F3F3] text-[#616161] border border-[#D1D1D1] hover:bg-[#EAEAEA]'
+                : hilConnected
+                  ? 'bg-[#EBF3FC] text-[#005A9E] border border-[#B3D6F2] hover:bg-[#DCEBFA]'
+                  : 'bg-[#F3F3F3] text-[#616161] border border-[#D1D1D1] hover:bg-[#EAEAEA]'
             }`}
           >
             <span
               className={`w-[7px] h-[7px] rounded-full ${
-                hilConnected ? 'bg-[#107C10]' : 'bg-[#9E9E9E]'
+                hilMode === 'physical'
+                  ? 'bg-[#107C10]'
+                  : hilConnected
+                    ? 'bg-[#0078D4]'
+                    : 'bg-[#9E9E9E]'
               }`}
             />
             <span>
-              {hilConnected
-                ? `STM32 HIL: Connected (${baudRate} bps)`
-                : 'STM32 HIL: Offline (Click to Connect)'}
+              {hilMode === 'physical'
+                ? `STM32 Physical: ${hilPortName} (${baudRate} bps)`
+                : hilConnected
+                  ? `Sim HIL (${baudRate} bps) — Pair USB`
+                  : 'STM32 HIL: Offline (Pair USB)'}
             </span>
           </button>
         </div>

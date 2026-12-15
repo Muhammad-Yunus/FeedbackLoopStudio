@@ -16,7 +16,9 @@ import { formatPoly } from '../engine/controlMath';
 import type {
   BottomTabId,
   ConsoleLogEntry,
+  HilMode,
   HilPacket,
+  HilTransportStats,
   StabilityAnalysis,
 } from '../types/control';
 
@@ -28,8 +30,13 @@ interface BottomDockPanelProps {
   logs: ConsoleLogEntry[];
   hilPackets: HilPacket[];
   hilConnected: boolean;
+  hilMode: HilMode;
+  hilPortName: string;
+  hilStats: HilTransportStats;
   onConnectWebSerial: () => void;
   onDisconnectWebSerial: () => void;
+  onToggleSimHil: () => void;
+  onSyncTuningToStm32: () => void;
   analysis: StabilityAnalysis;
   generatedCppCode: string;
   onDownloadCpp: () => void;
@@ -55,8 +62,13 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
   logs,
   hilPackets,
   hilConnected,
+  hilMode,
+  hilPortName,
+  hilStats,
   onConnectWebSerial,
   onDisconnectWebSerial,
+  onToggleSimHil,
+  onSyncTuningToStm32,
   analysis,
   generatedCppCode,
   onDownloadCpp,
@@ -267,24 +279,55 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
 
           {activeTab === 'webserial' && (
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <div className="flex items-center gap-2 text-[#616161]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                <div className="flex flex-wrap items-center gap-2 text-[#616161] tabular-nums">
                   <span>
                     Stream:{' '}
-                    <strong className="text-[#242424]">
-                      {hilConnected ? 'STM32F405 USB-CDC (1000 Hz)' : 'Disconnected'}
+                    <strong className={hilMode === 'physical' ? 'text-[#107C10]' : 'text-[#242424]'}>
+                      {hilMode === 'physical'
+                        ? `Physical USB-CDC (${hilPortName})`
+                        : hilConnected
+                          ? `Sim COBS Loopback (${hilPortName})`
+                          : 'Offline'}
                     </strong>
                   </span>
                   <span>|</span>
-                  <span>Frames Buffered: {hilPackets.length}</span>
+                  <span>RX: {hilStats.rxFrames}</span>
+                  <span>|</span>
+                  <span>TX: {hilStats.txFrames}</span>
+                  <span>|</span>
+                  <span className={hilStats.crcErrors > 0 ? 'text-[#C42B1C] font-semibold' : ''}>
+                    CRC Err: {hilStats.crcErrors}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={hilConnected ? onDisconnectWebSerial : onConnectWebSerial}
-                  className="h-[24px] px-2.5 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[11.5px] font-semibold text-[#242424] cursor-pointer"
-                >
-                  {hilConnected ? 'Pair Physical COM Port' : 'Reconnect HIL'}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!hilConnected}
+                    onClick={onSyncTuningToStm32}
+                    className="h-[24px] px-2.5 rounded-[4px] border border-[#B3D6F2] bg-[#EBF3FC] hover:bg-[#DCEBFA] disabled:opacity-45 text-[11px] font-semibold text-[#005A9E] cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    Sync Gains &rarr; STM32
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleSimHil}
+                    className="h-[24px] px-2.5 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[11px] font-medium text-[#242424] cursor-pointer"
+                  >
+                    {hilMode === 'simulated' ? 'Stop Sim Loop' : 'Sim Loopback'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={hilMode === 'physical' ? onDisconnectWebSerial : onConnectWebSerial}
+                    className={`h-[24px] px-2.5 rounded-[4px] text-[11px] font-semibold cursor-pointer ${
+                      hilMode === 'physical'
+                        ? 'border border-[#D1D1D1] bg-[#FDE7E9] text-[#C42B1C] hover:bg-[#FAD2D6]'
+                        : 'bg-[#0078D4] text-white hover:bg-[#106EBE]'
+                    }`}
+                  >
+                    {hilMode === 'physical' ? 'Disconnect COM' : 'Pair Physical COM'}
+                  </button>
+                </div>
               </div>
               <table className="w-full text-left border-collapse font-mono-code text-[11px] tabular-nums">
                 <thead>

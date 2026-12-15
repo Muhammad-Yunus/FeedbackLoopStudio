@@ -23,10 +23,16 @@ import {
   type ProjectPreset,
 } from './data/defaultDiagram';
 import {
-  computeCrc16,
+  discretizeBiquadTustin,
   formatPoly,
   generateStm32CppCode,
+  getBlockTransferFunction,
 } from './engine/controlMath';
+import {
+  drainHilRxStream,
+  encodeHilCommandFrame,
+  encodeHilTelemetryFrame,
+} from './engine/hilProtocol';
 import {
   analyzeDiagramGraph,
   runRobustnessSweep,
@@ -49,11 +55,26 @@ import type {
   DiagramBlock,
   DiagramWire,
   DisturbanceConfig,
+  HilMode,
   HilPacket,
+  HilTransportStats,
   SolverMethod,
   StabilityAnalysis,
   TuningMethod,
 } from './types/control';
+
+interface WebSerialPortLike {
+  readable: ReadableStream<Uint8Array> | null;
+  writable: WritableStream<Uint8Array> | null;
+  open: (options: {
+    baudRate: number;
+    dataBits?: number;
+    stopBits?: number;
+    parity?: 'none' | 'even' | 'odd';
+  }) => Promise<void>;
+  close: () => Promise<void>;
+  getInfo?: () => { usbVendorId?: number; usbProductId?: number };
+}
 
 interface DiagramSnapshot {
   blocks: DiagramBlock[];
@@ -122,6 +143,15 @@ function downloadTextFile(filename: string, content: string, mime = 'text/plain;
   URL.revokeObjectURL(url);
 }
 
+const COMPENSATOR_FILTER_KINDS = new Set<BlockKind>([
+  'lead_lag',
+  'lowpass_filter',
+  'highpass_filter',
+  'notch_filter',
+  'bandpass_filter',
+  'allpass_filter',
+]);
+
 function buildHilPacketFromStep(
   seq: number,
   pt: { t: number; e: number; u: number; y: number },
@@ -130,15 +160,25 @@ function buildHilPacketFromStep(
 ): HilPacket {
   const pwmPct = Math.min(100, Math.max(0, 50 + pt.u * 4.5));
   const adcVolts = Math.min(3.3, Math.max(0, pt.y * 3.1));
-  const jitterUs = Math.max(1, Math.min(25, Math.round((solveTimeMs / Math.max(1, stepCount)) * 1000)));
-  const payloadBytes = [
-    seq & 0xff,
-    (seq >> 8) & 0xff,
-    Math.round(pt.t * 100) & 0xff,
-    Math.round(Math.abs(pt.e) * 1000) & 0xff,
-    Math.round(pwmPct * 2) & 0xff,
-    Math.round(adcVolts * 50) & 0xff,
-  ];
+  const jitterUs = Math.max(
+    1,
+    Math.min(25, Math.round((solveTimeMs / Math.max(1, stepCount)) * 1000))
+  );
+  // Route simulated telemetry through the exact COBS + CRC-16/CCITT-FALSE wire codec
+  const encoded = encodeHilTelemetryFrame({
+    seq,
+    tSec: pt.t,
+    error: pt.e,
+    u: pt.u,
+    y: pt.y,
+    pwmPct,
+    adcVolts,
+    jitterUs,
+  });
+  const { packets } = drainHilRxStream(new Uint8Array(0), encoded);
+  if (packets[0]) {
+    return packets[0];
+  }
   return {
     id: `pkt-${seq}-${pt.t}`,
     timestamp: nowTimestamp(),
@@ -150,7 +190,7 @@ function buildHilPacketFromStep(
     pwmPct,
     adcVolts,
     jitterUs,
-    crcHex: computeCrc16(payloadBytes),
+    crcHex: '0x0000',
   };
 }
 
@@ -203,9 +243,19 @@ export default function App() {
   );
 
   // HIL & WebSerial state
-  const [hilConnected, setHilConnected] = useState(true);
-  const [hilPortName, setHilPortName] = useState('COM4');
+  const [hilMode, setHilMode] = useState<HilMode>('simulated');
+  const hilConnected = hilMode !== 'offline';
+  const [hilPortName, setHilPortName] = useState('COM4 (Sim)');
   const [baudRate, setBaudRate] = useState(115200);
+  const [hilStats, setHilStats] = useState<Omit<HilTransportStats, 'mode'>>({
+    rxFrames: 4,
+    txFrames: 0,
+    crcErrors: 0,
+  });
+  const serialPortRef = useRef<WebSerialPortLike | null>(null);
+  const serialReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  const rxBufferRef = useRef<Uint8Array>(new Uint8Array(0));
+  const serialReadAbortRef = useRef<boolean>(false);
 
   // Simulation playback state
   const [isSimulating, setIsSimulating] = useState(false);
@@ -280,6 +330,24 @@ export default function App() {
   const plantNum = analysis.compiled.effectivePlantNum;
   const plantDen = analysis.compiled.effectivePlantDen;
 
+  const activeSetpoint = useMemo(() => {
+    const src = blocks.find(
+      (b) =>
+        b.kind === 'step_input' ||
+        b.kind === 'constant_source' ||
+        b.kind === 'ramp_input' ||
+        b.kind === 'pulse_generator' ||
+        b.kind === 'doublet_input' ||
+        b.kind === 'sine_wave'
+    );
+    return src?.params.stepAmplitude ?? src?.params.dcOffset ?? 1.0;
+  }, [blocks]);
+
+  const activeFfGain = useMemo(() => {
+    const ffBlk = blocks.find((b) => b.kind === 'feedforward_gain');
+    return ffBlk?.params.gain ?? 0.0;
+  }, [blocks]);
+
   // Graph-compiled STM32F405 HAL C++17 Firmware
   const generatedCppCode = useMemo(() => {
     const satBlk = blocks.find(
@@ -291,27 +359,51 @@ export default function App() {
     const discreteBlk = blocks.find(
       (b) => b.kind === 'digital_pid' || b.kind === 'zoh'
     );
-    const ffBlk = blocks.find((b) => b.kind === 'feedforward_gain');
     const pidBlk = blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
+    const ts = Math.max(0.0005, discreteBlk?.params.sampleTime ?? 0.001);
+    const compensators = blocks
+      .filter((b) => COMPENSATOR_FILTER_KINDS.has(b.kind))
+      .map((b) => {
+        const tf = getBlockTransferFunction(b);
+        return {
+          title: `${b.title} (${b.id})`,
+          ...discretizeBiquadTustin(tf.num, tf.den, ts),
+        };
+      });
 
     return generateStm32CppCode({
       kp,
       ki,
       kd,
-      ts: discreteBlk?.params.sampleTime ?? 0.001,
+      ts,
+      baudRate,
       uMin: satBlk?.params.satMin ?? -12.0,
       uMax: satBlk?.params.satMax ?? 12.0,
       sensorGain: analysis.compiled.effectiveSensorGain,
-      ffGain: ffBlk?.params.gain ?? 0.0,
+      ffGain: activeFfGain,
       filterN: pidBlk?.params.filterN ?? 80.0,
+      setpoint: activeSetpoint,
       projectFilename,
       closedLoopNum: analysis.closedLoopNum,
       closedLoopDen: analysis.closedLoopDen,
       plantNum,
       plantDen,
       isMultiLoop: analysis.compiled.isMultiLoop,
+      compensators,
     });
-  }, [blocks, kp, ki, kd, analysis, projectFilename, plantNum, plantDen]);
+  }, [
+    blocks,
+    kp,
+    ki,
+    kd,
+    baudRate,
+    activeFfGain,
+    activeSetpoint,
+    analysis,
+    projectFilename,
+    plantNum,
+    plantDen,
+  ]);
 
   // Derive real HIL telemetry from actual final simulation state
   const latestStepPt = analysis.stepData[analysis.stepData.length - 1] ?? {
@@ -1085,6 +1177,55 @@ export default function App() {
     []
   );
 
+  const sendHilCommandToHardware = useCallback(
+    async (
+      runEnable: boolean,
+      resetIntegrator = false,
+      overrideGains?: { kp: number; ki: number; kd: number }
+    ) => {
+      const cmdKp = overrideGains?.kp ?? kp;
+      const cmdKi = overrideGains?.ki ?? ki;
+      const cmdKd = overrideGains?.kd ?? kd;
+      const frame = encodeHilCommandFrame({
+        setpoint: activeSetpoint,
+        kp: cmdKp,
+        ki: cmdKi,
+        kd: cmdKd,
+        ffGain: activeFfGain,
+        runEnable,
+        resetIntegrator,
+      });
+
+      if (hilMode === 'physical' && serialPortRef.current?.writable) {
+        try {
+          const writer = serialPortRef.current.writable.getWriter();
+          try {
+            await writer.write(frame);
+          } finally {
+            writer.releaseLock();
+          }
+          setHilStats((prev) => ({ ...prev, txFrames: prev.txFrames + 1 }));
+          appendLog(
+            'INFO',
+            `HIL TX (${frame.length}B COBS): sp=${activeSetpoint.toFixed(2)}, Kp=${cmdKp.toFixed(2)}, Ki=${cmdKi.toFixed(2)}, Kd=${cmdKd.toFixed(2)}, run=${runEnable ? 1 : 0}`
+          );
+        } catch (err) {
+          appendLog(
+            'WARN',
+            `WebSerial TX failed: ${err instanceof Error ? err.message : 'Write error'}`
+          );
+        }
+      } else if (hilMode === 'simulated') {
+        setHilStats((prev) => ({ ...prev, txFrames: prev.txFrames + 1 }));
+        appendLog(
+          'INFO',
+          `Sim HIL TX (${frame.length}B COBS): sp=${activeSetpoint.toFixed(2)}, Kp=${cmdKp.toFixed(2)}, Ki=${cmdKi.toFixed(2)}, Kd=${cmdKd.toFixed(2)}, run=${runEnable ? 1 : 0}`
+        );
+      }
+    },
+    [hilMode, activeSetpoint, kp, ki, kd, activeFfGain, appendLog]
+  );
+
   const handleApplyTuning = () => {
     const tStr = `(${formatPoly(analysis.closedLoopNum)}) / (${formatPoly(analysis.closedLoopDen)})`;
     appendLog(
@@ -1096,12 +1237,16 @@ export default function App() {
       `Stability updated: Overshoot = ${analysis.overshootPct.toFixed(1)}%, Settling = ${analysis.settlingTime.toFixed(2)}s, GM = ${analysis.gainMarginDb.toFixed(1)} dB, PM = +${analysis.phaseMarginDeg.toFixed(1)}°`
     );
     if (hilConnected) {
+      void sendHilCommandToHardware(true, false);
+    }
+    if (hilMode === 'simulated') {
       const pkt = buildHilPacketFromStep(
         (hilPackets[0]?.seq ?? 300) + 100,
         latestStepPt,
         analysis.compiled.solveTimeMs
       );
       setHilPackets((prev) => [pkt, ...prev.slice(0, 39)]);
+      setHilStats((prev) => ({ ...prev, rxFrames: prev.rxFrames + 1 }));
       setHilTelemetry({
         adcVolts: pkt.adcVolts,
         pwmPct: pkt.pwmPct,
@@ -1132,9 +1277,16 @@ export default function App() {
       'AI',
       `${tuned.summary}: Kp=${tuned.kp.toFixed(2)}, Ki=${tuned.ki.toFixed(2)}, Kd=${tuned.kd.toFixed(2)} | OS=${tuned.metrics.overshootPct.toFixed(1)}%, Ts=${tuned.metrics.settlingTime.toFixed(2)}s, PM=+${tuned.metrics.phaseMarginDeg.toFixed(1)}°`
     );
+    if (hilMode === 'physical') {
+      void sendHilCommandToHardware(true, false, {
+        kp: tuned.kp,
+        ki: tuned.ki,
+        kd: tuned.kd,
+      });
+    }
   };
 
-  // Simulation playback loop stepping through solved ODE stepData
+  // Simulation playback loop stepping through solved ODE stepData (simulated loopback only)
   useEffect(() => {
     if (!isSimulating) return;
     let tick = 0;
@@ -1149,7 +1301,7 @@ export default function App() {
         Math.floor((tick / totalTicks) * (analysis.stepData.length - 1))
       );
       const pt = analysis.stepData[sampleIdx];
-      if (pt) {
+      if (pt && hilMode !== 'physical') {
         setPlaybackErrorVal(Math.abs(pt.e));
         const pkt = buildHilPacketFromStep(
           300 + tick * 20,
@@ -1162,8 +1314,9 @@ export default function App() {
           jitterUs: pkt.jitterUs,
         });
 
-        if (hilConnected && tick % 4 === 0) {
+        if (hilMode === 'simulated' && tick % 4 === 0) {
           setHilPackets((prev) => [pkt, ...prev.slice(0, 39)]);
+          setHilStats((prev) => ({ ...prev, rxFrames: prev.rxFrames + 1 }));
           appendLog(
             'HIL RX',
             `[1000 Hz]: { t: ${pkt.t.toFixed(3)}s, e: ${pkt.error.toFixed(3)}, u: ${pkt.u.toFixed(2)}V, y: ${pkt.y.toFixed(2)}V, pwm: ${pkt.pwmPct.toFixed(1)}% }`
@@ -1173,7 +1326,9 @@ export default function App() {
 
       if (tick >= totalTicks) {
         setIsSimulating(false);
-        setPlaybackErrorVal(null);
+        if (hilMode !== 'physical') {
+          setPlaybackErrorVal(null);
+        }
         appendLog(
           'INFO',
           `Simulation completed (${simTime.toFixed(1)}s) via ${solver} in ${analysis.compiled.solveTimeMs.toFixed(2)}ms. Overshoot=${analysis.overshootPct.toFixed(1)}%, Settling=${analysis.settlingTime.toFixed(2)}s`
@@ -1182,51 +1337,217 @@ export default function App() {
     }, 110);
 
     return () => window.clearInterval(timer);
-  }, [isSimulating, analysis, hilConnected, simTime, solver, appendLog]);
+  }, [isSimulating, analysis, hilMode, simTime, solver, appendLog]);
 
   const handleRunSimulation = () => {
     if (isSimulating) {
       setIsSimulating(false);
       setPlaybackErrorVal(null);
+      if (hilMode === 'physical') {
+        void sendHilCommandToHardware(false, false);
+      }
       appendLog('WARN', 'Simulation paused by user.');
       return;
     }
     setSimProgressPct(0);
     setIsSimulating(true);
+    if (hilConnected) {
+      void sendHilCommandToHardware(true, true);
+    }
     appendLog(
       'INFO',
       `Starting ${solver} simulation (${simTime.toFixed(1)}s) on ${projectFilename} [${analysis.compiled.loopCount} loop(s), ${analysis.compiled.forwardBlockIds.length} forward, ${analysis.compiled.feedbackBlockIds.length} feedback blocks]...`
     );
   };
 
+  const closeActiveSerialPort = useCallback(async () => {
+    serialReadAbortRef.current = true;
+    const reader = serialReaderRef.current;
+    serialReaderRef.current = null;
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Reader may already be closed
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Lock may already be released
+      }
+    }
+    const port = serialPortRef.current;
+    serialPortRef.current = null;
+    if (port) {
+      try {
+        await port.close();
+      } catch {
+        // Port may already be closed/unplugged
+      }
+    }
+    rxBufferRef.current = new Uint8Array(0);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      void closeActiveSerialPort();
+    };
+  }, [closeActiveSerialPort]);
+
+  const handleDisconnectWebSerial = useCallback(async () => {
+    await closeActiveSerialPort();
+    setHilMode('offline');
+    setHilPortName('Offline');
+    appendLog('INFO', 'HIL WebSerial port disconnected (running pure host ODE solver).');
+  }, [closeActiveSerialPort, appendLog]);
+
+  const handleToggleSimHil = useCallback(async () => {
+    if (hilMode === 'physical') {
+      await closeActiveSerialPort();
+      setHilMode('simulated');
+      setHilPortName('COM4 (Sim)');
+      appendLog('INFO', 'Switched from physical USB-CDC to simulated STM32 COBS loopback.');
+      return;
+    }
+    if (hilMode === 'simulated') {
+      setHilMode('offline');
+      setHilPortName('Offline');
+      appendLog('INFO', 'Simulated HIL loopback paused (host ODE solver active).');
+    } else {
+      setHilMode('simulated');
+      setHilPortName('COM4 (Sim)');
+      appendLog('INFO', `Simulated STM32F405 COBS loopback active on COM4 @ ${baudRate} bps.`);
+    }
+  }, [hilMode, closeActiveSerialPort, baudRate, appendLog]);
+
   const handleWebSerialConnect = async () => {
     const navSerial = (
       navigator as unknown as {
         serial?: {
-          requestPort: () => Promise<{ open: (opts: { baudRate: number }) => Promise<void> }>;
+          requestPort: () => Promise<WebSerialPortLike>;
         };
       }
     ).serial;
-    if (navSerial && typeof navSerial.requestPort === 'function') {
-      try {
-        const port = await navSerial.requestPort();
-        await port.open({ baudRate });
-        setHilConnected(true);
-        setHilPortName('USB-CDC');
-        appendLog('INFO', `Physical WebSerial port opened @ ${baudRate} bps (STM32 HIL active).`);
-        return;
-      } catch {
-        // User cancelled port picker or iframe policy blocked serial chooser
-      }
+
+    if (!navSerial || typeof navSerial.requestPort !== 'function') {
+      appendLog(
+        'WARN',
+        'WebSerial API unavailable in this browser/context. Use Chromium/Edge over HTTPS or localhost top-level window to pair a physical STM32.'
+      );
+      return;
     }
-    setHilConnected((prev) => !prev);
-    setHilPortName('COM4');
-    appendLog(
-      'INFO',
-      hilConnected
-        ? 'WebSerial HIL paused (running pure host ODE solver).'
-        : `HIL: STM32F405 loop re-attached on COM4 @ ${baudRate} bps`
-    );
+
+    try {
+      const port = await navSerial.requestPort();
+      await closeActiveSerialPort();
+      await port.open({ baudRate, dataBits: 8, stopBits: 1, parity: 'none' });
+
+      const info = port.getInfo?.();
+      const usbLabel =
+        info?.usbVendorId !== undefined
+          ? `USB-CDC (${info.usbVendorId.toString(16).padStart(4, '0').toUpperCase()}:${(info.usbProductId ?? 0).toString(16).padStart(4, '0').toUpperCase()})`
+          : 'USB-CDC';
+
+      serialPortRef.current = port;
+      serialReadAbortRef.current = false;
+      rxBufferRef.current = new Uint8Array(0);
+      setHilMode('physical');
+      setHilPortName(usbLabel);
+      setBottomTab('webserial');
+      appendLog('INFO', `Physical WebSerial port opened (${usbLabel}) @ ${baudRate} bps.`);
+
+      // Send initial live PID & setpoint frame to STM32 over COBS
+      if (port.writable) {
+        const initFrame = encodeHilCommandFrame({
+          setpoint: activeSetpoint,
+          kp,
+          ki,
+          kd,
+          ffGain: activeFfGain,
+          runEnable: true,
+          resetIntegrator: true,
+        });
+        const writer = port.writable.getWriter();
+        try {
+          await writer.write(initFrame);
+          setHilStats((prev) => ({ ...prev, txFrames: prev.txFrames + 1 }));
+        } finally {
+          writer.releaseLock();
+        }
+      }
+
+      // Start live binary COBS + CRC-16/CCITT-FALSE RX loop
+      if (port.readable) {
+        const reader = port.readable.getReader();
+        serialReaderRef.current = reader;
+        void (async () => {
+          let logThrottle = 0;
+          try {
+            while (!serialReadAbortRef.current) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (!value || value.length === 0) continue;
+
+              const { packets, remaining, crcErrors } = drainHilRxStream(
+                rxBufferRef.current,
+                value
+              );
+              rxBufferRef.current = remaining;
+
+              if (crcErrors > 0 || packets.length > 0) {
+                setHilStats((prev) => ({
+                  ...prev,
+                  rxFrames: prev.rxFrames + packets.length,
+                  crcErrors: prev.crcErrors + crcErrors,
+                }));
+              }
+
+              if (packets.length > 0) {
+                const latest = packets[packets.length - 1];
+                setHilPackets((prev) => [...packets.slice().reverse(), ...prev].slice(0, 60));
+                setHilTelemetry({
+                  adcVolts: latest.adcVolts,
+                  pwmPct: latest.pwmPct,
+                  jitterUs: latest.jitterUs,
+                });
+                setPlaybackErrorVal(Math.abs(latest.error));
+                logThrottle++;
+                if (logThrottle % 10 === 1) {
+                  appendLog(
+                    'HIL RX',
+                    `[${usbLabel}]: #${latest.seq} t=${latest.t.toFixed(3)}s e=${latest.error.toFixed(3)} u=${latest.u.toFixed(2)}V y=${latest.y.toFixed(2)}V pwm=${latest.pwmPct.toFixed(1)}% jitter=${latest.jitterUs}µs ${latest.crcHex}`
+                  );
+                }
+              }
+            }
+          } catch (readErr) {
+            if (!serialReadAbortRef.current) {
+              appendLog(
+                'WARN',
+                `Physical WebSerial stream interrupted: ${readErr instanceof Error ? readErr.message : 'Device disconnected'}`
+              );
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+            if (serialReaderRef.current === reader) {
+              serialReaderRef.current = null;
+            }
+            if (!serialReadAbortRef.current) {
+              await closeActiveSerialPort();
+              setHilMode('offline');
+              setHilPortName('Offline');
+            }
+          }
+        })();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cancelled or blocked';
+      appendLog('WARN', `Physical WebSerial port not opened (${msg}).`);
+    }
   };
 
   const handleAddBlockFromCatalog = (item: BlockCatalogItem, x?: number, y?: number) => {
@@ -1331,11 +1652,14 @@ export default function App() {
             setActiveActivity('canvas');
           }}
           hilConnected={hilConnected}
+          hilMode={hilMode}
           hilPortName={hilPortName}
+          hilStats={{ mode: hilMode, ...hilStats }}
           onConnectWebSerial={handleWebSerialConnect}
-          onDisconnectWebSerial={() => {
-            setHilConnected(false);
-            appendLog('INFO', 'HIL serial stream disconnected.');
+          onDisconnectWebSerial={handleDisconnectWebSerial}
+          onToggleSimHil={handleToggleSimHil}
+          onSyncTuningToStm32={() => {
+            void sendHilCommandToHardware(true, false);
           }}
           baudRate={baudRate}
           onChangeBaudRate={setBaudRate}
@@ -1396,8 +1720,16 @@ export default function App() {
             simTime={simTime}
             onChangeSimTime={setSimTime}
             hilConnected={hilConnected}
+            hilMode={hilMode}
+            hilPortName={hilPortName}
             baudRate={baudRate}
-            onToggleHilConnection={handleWebSerialConnect}
+            onToggleHilConnection={() => {
+              if (hilMode === 'physical') {
+                void handleDisconnectWebSerial();
+              } else {
+                void handleWebSerialConnect();
+              }
+            }}
             isSimulating={isSimulating}
             stepData={analysis.stepData}
             nodeSignals={analysis.nodeSignals}
@@ -1420,8 +1752,15 @@ export default function App() {
             logs={logs}
             hilPackets={hilPackets}
             hilConnected={hilConnected}
+            hilMode={hilMode}
+            hilPortName={hilPortName}
+            hilStats={{ mode: hilMode, ...hilStats }}
             onConnectWebSerial={handleWebSerialConnect}
-            onDisconnectWebSerial={() => setHilConnected(false)}
+            onDisconnectWebSerial={handleDisconnectWebSerial}
+            onToggleSimHil={handleToggleSimHil}
+            onSyncTuningToStm32={() => {
+              void sendHilCommandToHardware(true, false);
+            }}
             analysis={analysis}
             generatedCppCode={generatedCppCode}
             onDownloadCpp={() => downloadTextFile('pid_stm32f405.cpp', generatedCppCode)}
@@ -1473,6 +1812,7 @@ export default function App() {
       <StatusBar
         hilPortName={hilPortName}
         hilConnected={hilConnected}
+        hilMode={hilMode}
         isSimulating={isSimulating}
         simTime={simTime}
         simProgressPct={simProgressPct}
