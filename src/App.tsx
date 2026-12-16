@@ -13,6 +13,8 @@ import {
   HelpModal,
   SettingsModal,
 } from './components/WorkspaceModals';
+import { SimulinkImportModal } from './components/SimulinkImportModal';
+import type { SimulinkImportResult } from './engine/simulinkImporter';
 import {
   BLOCK_CATALOG,
   DEFAULT_BLOCKS,
@@ -304,6 +306,8 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [expandedPlotsOpen, setExpandedPlotsOpen] = useState(false);
   const [expandedPlotsFocus, setExpandedPlotsFocus] = useState<'both' | 'step' | 'bode'>('both');
+  const [simulinkImportOpen, setSimulinkImportOpen] = useState(false);
+  const [pendingSimulinkFile, setPendingSimulinkFile] = useState<File | null>(null);
 
   const pushSnapshot = useCallback(() => {
     diagramMutationEpochRef.current += 1;
@@ -635,6 +639,11 @@ export default function App() {
 
   const handleImportProjectFile = useCallback(
     async (file: File) => {
+      if (/\.(slx|mdl|xml)$/i.test(file.name)) {
+        setPendingSimulinkFile(file);
+        setSimulinkImportOpen(true);
+        return;
+      }
       try {
         const text = await file.text();
         const parsed = JSON.parse(text) as Partial<CsdProjectFile>;
@@ -659,6 +668,34 @@ export default function App() {
       } catch {
         appendLog('WARN', `Failed to parse project JSON from ${file.name}.`);
       }
+    },
+    [pushSnapshot, appendLog]
+  );
+
+  const handleConfirmSimulinkImport = useCallback(
+    (result: SimulinkImportResult) => {
+      if (!result.ok || result.blocks.length === 0) return;
+      pushSnapshot();
+      setAiCustomSummary(null);
+      setBlocks(cloneBlocks(result.blocks));
+      setWires(cloneWires(result.wires));
+      setProjectFilename(result.projectFilename);
+      setSolver(result.solver);
+      setSimTime(result.simTime);
+      setSelectedBlockId(null);
+      setBaselineAnalysis(null);
+      setHilPackets([]);
+      setHardwareTrace([]);
+      hwTraceT0Ref.current = null;
+      setSimulinkImportOpen(false);
+      setPendingSimulinkFile(null);
+
+      const unresolved = result.audit.variables.filter((v) => v.source === 'unresolved').length;
+      const warnings = result.audit.dataAudit.filter((d) => d.severity === 'warning').length;
+      appendLog(
+        unresolved > 0 || warnings > 0 ? 'WARN' : 'INFO',
+        `Imported Simulink ${result.audit.sourceFormat.toUpperCase()} "${result.audit.modelName}" (${result.blocks.length} blocks, ${result.wires.length} wires, solver ${result.solver}, Ts=${result.simTime}s${unresolved > 0 ? `, ${unresolved} unresolved vars` : ''}).`
+      );
     },
     [pushSnapshot, appendLog]
   );
@@ -1847,6 +1884,10 @@ export default function App() {
         onRedo={handleRedo}
         onSaveProject={handleSaveProject}
         onImportProjectFile={handleImportProjectFile}
+        onOpenSimulinkImport={() => {
+          setPendingSimulinkFile(null);
+          setSimulinkImportOpen(true);
+        }}
         onRunSimulation={handleRunSimulation}
         aiChatOpen={aiChatOpen}
         onToggleAiAssistant={() => {
@@ -2127,6 +2168,16 @@ export default function App() {
         baselineStepData={baselineAnalysis?.stepData ?? null}
         robustnessEnvelope={robustnessResult?.envelope ?? null}
         hardwareStepData={hilMode === 'physical' && hardwareTrace.length > 1 ? hardwareTrace : null}
+      />
+
+      <SimulinkImportModal
+        open={simulinkImportOpen}
+        onClose={() => {
+          setSimulinkImportOpen(false);
+          setPendingSimulinkFile(null);
+        }}
+        onConfirmImport={handleConfirmSimulinkImport}
+        initialFile={pendingSimulinkFile}
       />
     </div>
   );

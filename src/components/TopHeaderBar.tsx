@@ -23,6 +23,7 @@ interface TopHeaderBarProps {
   onRedo: () => void;
   onSaveProject: () => void;
   onImportProjectFile: (file: File) => void;
+  onOpenSimulinkImport: () => void;
   onRunSimulation: () => void;
   aiChatOpen?: boolean;
   onToggleAiAssistant: () => void;
@@ -41,6 +42,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   onRedo,
   onSaveProject,
   onImportProjectFile,
+  onOpenSimulinkImport,
   onRunSimulation,
   aiChatOpen = false,
   onToggleAiAssistant,
@@ -51,9 +53,11 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
 }) => {
   const [exportOpen, setExportOpen] = useState(false);
   const [tuneMenuOpen, setTuneMenuOpen] = useState(false);
+  const [openMenuVisible, setOpenMenuVisible] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const tuneDropdownRef = useRef<HTMLDivElement>(null);
+  const openMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -64,6 +68,9 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
       if (tuneDropdownRef.current && !tuneDropdownRef.current.contains(e.target as Node)) {
         setTuneMenuOpen(false);
       }
+      if (openMenuRef.current && !openMenuRef.current.contains(e.target as Node)) {
+        setOpenMenuVisible(false);
+      }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
@@ -71,11 +78,11 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
 
   return (
     <header className="h-[48px] bg-[#F3F3F3] border-b border-[#E0E0E0] px-3 flex items-center justify-between shrink-0 z-30">
-      {/* Hidden .csd file importer */}
+      {/* Hidden .csd / Simulink file importer */}
       <input
         ref={fileInputRef}
         type="file"
-        accept=".csd,.json"
+        accept=".csd,.json,.slx,.mdl,.xml"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -135,15 +142,44 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
           >
             <ArrowRedo16Regular className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            title="Open .csd Project JSON"
-            aria-label="Open Project"
-            className="w-7 h-7 rounded-[4px] bg-white border border-[#D1D1D1] hover:bg-[#F5F5F5] flex items-center justify-center text-[#242424] cursor-pointer"
-          >
-            <FolderOpen16Regular className="w-3.5 h-3.5 text-[#616161]" />
-          </button>
+          <div className="relative" ref={openMenuRef}>
+            <button
+              type="button"
+              onClick={() => setOpenMenuVisible((p) => !p)}
+              title="Open .csd Project or Import MATLAB Simulink (.slx / .mdl / .xml)"
+              aria-label="Open Project or Import Simulink"
+              className="w-7 h-7 rounded-[4px] bg-white border border-[#D1D1D1] hover:bg-[#F5F5F5] flex items-center justify-center text-[#242424] cursor-pointer"
+            >
+              <FolderOpen16Regular className="w-3.5 h-3.5 text-[#616161]" />
+            </button>
+            {openMenuVisible && (
+              <div className="absolute left-0 top-[32px] w-64 bg-white border border-[#E0E0E0] rounded-[6px] fluent-elevation-8 py-1 z-50">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenuVisible(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12px] text-[#242424] hover:bg-[#F3F3F3] cursor-pointer"
+                >
+                  <div className="font-medium">Open Project (.csd / .json)</div>
+                  <div className="text-[10.5px] text-[#616161]">Load Feedback Loop Studio schematic</div>
+                </button>
+                <div className="my-1 border-t border-[#E5E5E5]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenuVisible(false);
+                    onOpenSimulinkImport();
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12px] text-[#242424] hover:bg-[#F3F3F3] cursor-pointer"
+                >
+                  <div className="font-medium text-[#0078D4]">Import MATLAB Simulink &amp; Audit...</div>
+                  <div className="text-[10.5px] text-[#616161]">.slx, .mdl, blockdiagram.xml + .m vars</div>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={onSaveProject}
