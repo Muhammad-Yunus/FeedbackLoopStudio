@@ -139,9 +139,11 @@ export function formatPoly(coeffs: number[], variable = 's'): string {
     const power = deg - i;
     const absVal = Math.abs(c);
     const numStr =
-      Math.abs(absVal - Math.round(absVal)) < 1e-3
+      Math.round(absVal) >= 1 && Math.abs(absVal - Math.round(absVal)) < 1e-3
         ? Math.round(absVal).toString()
-        : Number(absVal.toFixed(2)).toString();
+        : absVal < 0.01
+          ? Number(absVal.toPrecision(2)).toString()
+          : Number(absVal.toFixed(2)).toString();
 
     let term = '';
     if (power === 0) {
@@ -270,9 +272,44 @@ export function stateSpace2x2ToTf(
   };
 }
 
+export function buildFilteredPidTf(
+  kp: number,
+  ki: number,
+  kd: number,
+  filterN: number,
+  b = 1,
+  c = 1
+): { num: number[]; den: number[] } {
+  const n = Math.max(1, filterN);
+  const kpEff = b * kp;
+  const kdEff = c * kd;
+  const hasI = Math.abs(ki) >= 1e-6;
+  const hasD = Math.abs(kdEff) >= 1e-6;
+
+  if (!hasI && !hasD) {
+    return { num: [kpEff], den: [1] };
+  }
+  if (!hasD) {
+    return {
+      num: trimLeadingZeros([kpEff, ki]),
+      den: [1, 0],
+    };
+  }
+  if (!hasI) {
+    return {
+      num: trimLeadingZeros([kpEff + kdEff * n, kpEff * n]),
+      den: [1, n],
+    };
+  }
+  return {
+    num: trimLeadingZeros([kpEff + kdEff * n, kpEff * n + ki, ki * n]),
+    den: [1, n, 0],
+  };
+}
+
 /**
  * Convert any block's physical/control parameters into its exact continuous-time LTI Transfer Function N(s)/D(s).
- * Nonlinear blocks return unity linearized pass-through [1]/[1] for symbolic/Bode inspection while executing nonlinearly in ODE.
+ * Nonlinear blocks return unity linearized pass-through [1]/[1] (or half-sample Padé lag for ZOH) for symbolic/Bode inspection while executing nonlinearly in ODE.
  */
 export function getBlockTransferFunction(block: DiagramBlock): {
   num: number[];
@@ -292,7 +329,7 @@ export function getBlockTransferFunction(block: DiagramBlock): {
 
     case 'derivative': {
       const kd = p.kd ?? 0.5;
-      const n = Math.max(1, p.filterN ?? 50);
+      const n = Math.max(5, p.filterN ?? 50);
       return { num: [kd * n, 0], den: [1, n], isNonlinear: false };
     }
 
@@ -303,7 +340,7 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     }
 
     case 'first_order_delay': {
-      // FOPDT: K * e^(-delayTau * s) / (tau*s + 1) using 1st/2nd-order Padé for frequency/symbolic
+      // FOPDT: K * e^(-delayTau * s) / (tau*s + 1) using 2nd-order Padé for frequency/symbolic
       const k = p.gain ?? 1.5;
       const tau = Math.max(1e-3, p.tau ?? 0.45);
       const td = Math.max(0, p.delayTau ?? 0.08);
@@ -394,12 +431,13 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       const kp = p.kp ?? 4.5;
       const ki = p.ki ?? 2.1;
       const kd = p.kd ?? 0.8;
-      if (Math.abs(ki) < 1e-6 && Math.abs(kd) < 1e-6) {
-        return { num: [kp], den: [1], isNonlinear: block.kind === 'digital_pid' };
-      }
+      const filterN =
+        block.kind === 'digital_pid'
+          ? Math.max(5, p.filterN ?? 80)
+          : Math.max(10, p.filterN ?? 80);
+      const tf = buildFilteredPidTf(kp, ki, kd, filterN);
       return {
-        num: trimLeadingZeros([kd, kp, ki]),
-        den: [1, 0],
+        ...tf,
         isNonlinear: block.kind === 'digital_pid',
       };
     }
@@ -407,6 +445,9 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     case 'pi_controller': {
       const kp = p.kp ?? 2.5;
       const ki = p.ki ?? 1.8;
+      if (Math.abs(ki) < 1e-6) {
+        return { num: [kp], den: [1], isNonlinear: false };
+      }
       return {
         num: trimLeadingZeros([kp, ki]),
         den: [1, 0],
@@ -417,10 +458,9 @@ export function getBlockTransferFunction(block: DiagramBlock): {
     case 'pd_controller': {
       const kp = p.kp ?? 4.0;
       const kd = p.kd ?? 1.2;
-      const n = Math.max(1, p.filterN ?? 60);
+      const n = Math.max(10, p.filterN ?? 60);
       return {
-        num: [kp + kd * n, kp * n],
-        den: [1, n],
+        ...buildFilteredPidTf(kp, 0, kd, n),
         isNonlinear: false,
       };
     }
@@ -441,29 +481,32 @@ export function getBlockTransferFunction(block: DiagramBlock): {
 
     case 'smith_predictor': {
       // Exact Smith Predictor compensator: C_eff(s) = C(s) / (1 + C(s)*Gm(s)*(1 - e^(-td*s)))
-      // Using 1st-order Padé for (1 - e^(-td*s)) ≈ td*s / (0.5*td*s + 1) so origin pole s cancels cleanly.
+      // Using 1st-order Padé for (1 - e^(-td*s)) ≈ td*s / (0.5*td*s + 1) and filtered derivative C(s).
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
       const kd = p.kd ?? 0.0;
+      const n = Math.max(5, p.filterN ?? 60);
       const k = p.gain ?? 1.0;
       const tau = Math.max(0.01, p.tau ?? 0.45);
       const td = Math.max(0, p.delayTau ?? 0.08);
-      const cNum = trimLeadingZeros([kd, kp, ki]);
+      const cTf = buildFilteredPidTf(kp, ki, kd, n);
       if (td < 1e-4) {
         return {
-          num: cNum,
-          den: [1, 0],
+          num: cTf.num,
+          den: cTf.den,
           isNonlinear: true,
         };
       }
       const gmDen = [tau, 1];
       const pade1Den = [0.5 * td, 1];
       const modelLoopDen = polyMul(gmDen, pade1Den);
-      const feedbackCorr = polyScale(cNum, k * td);
-      const effInnerDen = polyAdd(modelLoopDen, feedbackCorr);
+      const effNum = trimLeadingZeros(polyMul(cTf.num, modelLoopDen));
+      const effDen = trimLeadingZeros(
+        polyAdd(polyMul(cTf.den, modelLoopDen), polyMul(cTf.num, [k * td, 0]))
+      );
       return {
-        num: trimLeadingZeros(polyMul(cNum, modelLoopDen)),
-        den: trimLeadingZeros(polyMul([1, 0], effInnerDen)),
+        num: effNum,
+        den: effDen,
         isNonlinear: true,
       };
     }
@@ -472,20 +515,16 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       // LQR state-feedback + integral action synthesized via Continuous Algebraic Riccati Equation
       const q = Math.max(0.1, p.lqrQ ?? 10);
       const r = Math.max(0.01, p.lqrR ?? 1);
-      if (p.kp !== undefined && p.ki !== undefined && p.kd !== undefined) {
-        return {
-          num: trimLeadingZeros([p.kd, p.kp, p.ki]),
-          den: [1, 0],
-          isNonlinear: false,
-        };
-      }
-      const gains = solveLqrServoGains([1], [1, 2, 4], q, r);
+      const filterN = Math.max(10, p.filterN ?? 80);
+      const gains =
+        p.kp !== undefined && p.ki !== undefined && p.kd !== undefined
+          ? { kp: p.kp, ki: p.ki, kd: p.kd }
+          : solveLqrServoGains([1], [1, 2, 4], q, r);
       const kp = p.kp ?? gains.kp;
       const kd = p.kd ?? gains.kd;
       const ki = p.ki ?? gains.ki;
       return {
-        num: trimLeadingZeros([kd, kp, ki]),
-        den: [1, 0],
+        ...buildFilteredPidTf(kp, ki, kd, filterN),
         isNonlinear: false,
       };
     }
@@ -564,13 +603,18 @@ export function getBlockTransferFunction(block: DiagramBlock): {
       return { num: [p.gain ?? 1], den: [1], isNonlinear: false };
     }
 
+    case 'zoh': {
+      // Standard 1st-order Padé continuous approximation of ZOH phase lag: (1 - e^-Ts*s)/(Ts*s) ≈ 1 / ((Ts/2)*s + 1)
+      const ts = Math.max(0.001, p.sampleTime ?? 0.04);
+      return { num: [1], den: [0.5 * ts, 1], isNonlinear: true };
+    }
+
     case 'saturation':
     case 'rate_limiter':
     case 'dead_zone':
     case 'backlash':
     case 'hysteresis_relay':
     case 'quantizer':
-    case 'zoh':
     case 'bang_bang':
     case 'sliding_mode':
     case 'abs_block':
@@ -1082,7 +1126,7 @@ export function computeFrequencyResponse(
 
 /**
  * Compute Evans Root Locus trajectories for 1 + K * (openLoopNum(s) / openLoopDen(s)) = 0
- * Sweeps K logarithmically from 0.02 to 25.0 and tracks branches via nearest-pole assignment.
+ * Sweeps K logarithmically from 0.01 to 50.0 and tracks branches via nearest-pole assignment.
  */
 export function computeRootLocus(
   openLoopNum: number[],
@@ -1099,11 +1143,11 @@ export function computeRootLocus(
     return { openLoopPoles, openLoopZeros, branches: [], currentPoles };
   }
 
-  const kSteps = 56;
+  const kSteps = 64;
   const kValues: number[] = [];
   for (let i = 0; i < kSteps; i++) {
     const frac = i / (kSteps - 1);
-    kValues.push(0.02 * Math.pow(1250, frac)); // 0.02 .. 25.0
+    kValues.push(0.01 * Math.pow(5000, frac)); // 0.01 .. 50.0
   }
 
   const branches: RootLocusBranch[] = Array.from({ length: nPoles }, () => ({

@@ -275,14 +275,14 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
             </svg>
           </div>
 
-          {/* 3. Evans Root Locus (Gain Sweep K ∈ [0.02, 25]) */}
+          {/* 3. Evans Root Locus (Gain Sweep K ∈ [0.01, 50]) */}
           <div className="border border-[#E0E0E0] rounded-[6px] p-2.5 bg-[#FAFAFA]">
             <div className="flex items-center justify-between mb-1">
               <span className="text-[12px] font-semibold text-[#242424]">
                 Root Locus (1 + K·L(s) = 0)
               </span>
               <span className="text-[10px] font-mono-code text-[#616161]">
-                K ∈ [0.02..25]
+                K ∈ [0.01..50]
               </span>
             </div>
             <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto bg-white border border-[#E5E5E5] rounded">

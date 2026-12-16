@@ -127,8 +127,20 @@ export const StepResponseChart: React.FC<StepPlotProps> = ({
   const peakYPos = mapY(peakValue);
   const settleX = mapX(Math.min(maxTime, settlingTime));
 
-  const yTicks = [yMin, yMin + (yMax - yMin) * 0.25, yMin + (yMax - yMin) * 0.5, targetRef, yMax]
-    .filter((v, idx, arr) => v >= yMin - 0.01 && v <= yMax + 0.01 && arr.findIndex((x) => Math.abs(x - v) < 0.03) === idx)
+  const yTicks = [
+    yMin,
+    yMin + (yMax - yMin) * 0.25,
+    yMin + (yMax - yMin) * 0.5,
+    yMin + (yMax - yMin) * 0.75,
+    targetRef,
+    yMax,
+  ]
+    .filter(
+      (v, idx, arr) =>
+        v >= yMin - 0.01 &&
+        v <= yMax + 0.01 &&
+        arr.findIndex((x) => Math.abs(x - v) < Math.max(0.03, (yMax - yMin) * 0.06)) === idx
+    )
     .sort((a, b) => a - b);
   const xTicks = [0, 0.2, 0.4, 0.6, 0.8, 1.0].map((f) => Number((f * maxTime).toFixed(2)));
 
@@ -673,6 +685,28 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
         </text>
 
         <g clipPath={`url(#${clipId})`}>
+          {phMin <= -180 && phMax >= -180 && (
+            <g>
+              <line
+                x1={padL}
+                y1={mapPhY(-180)}
+                x2={W - padR}
+                y2={mapPhY(-180)}
+                stroke="#008272"
+                strokeOpacity="0.45"
+                strokeWidth="0.85"
+                strokeDasharray="3 3"
+              />
+              <text
+                x={W - padR - 4}
+                y={mapPhY(-180) - 3}
+                textAnchor="end"
+                className="fill-[#008272] text-[7px] font-mono-code opacity-80"
+              >
+                -180°
+              </text>
+            </g>
+          )}
           <path d={magPath} fill="none" stroke="#0078D4" strokeWidth="1.7" />
           <path d={phasePath} fill="none" stroke="#008272" strokeWidth="1.5" />
 

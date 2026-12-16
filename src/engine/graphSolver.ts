@@ -1,4 +1,5 @@
 import {
+  buildFilteredPidTf,
   complexAdd,
   complexDiv,
   complexMul,
@@ -159,8 +160,8 @@ function stepCanonicalSS(
     return;
   }
 
-  // RK4 (single step) or RK45 (5x fine micro-substeps with linear input interpolation)
-  const sub = solver === 'RK45' ? 5 : 1;
+  // RK4 (single step) or RK45 (2x fine micro-substeps with linear input interpolation)
+  const sub = solver === 'RK45' ? 2 : 1;
   const h = dt / sub;
   for (let s = 0; s < sub; s++) {
     const f0 = s / sub;
@@ -181,6 +182,13 @@ function stepCanonicalSS(
       ss.state[i] += (h / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]);
     }
   }
+}
+
+function predictIntervalEnd(uPrev: number, uCurr: number, isFirstStep: boolean): number {
+  if (isFirstStep) return uCurr;
+  const delta = uCurr - uPrev;
+  if (Math.abs(delta) > 0.25 * (Math.abs(uCurr) + 1e-2)) return uCurr;
+  return uCurr + delta;
 }
 
 interface BlockRuntime {
@@ -212,6 +220,8 @@ interface BlockRuntime {
   integral: number;
   derivState: number;
   prevInput: number;
+  prevEd: number;
+  prevDelayedInput: number;
   lastOutput: number;
   lastSampleTime: number;
   delayBuffer: number[];
@@ -256,12 +266,12 @@ function getBlockTfResolved(
   lqrGainsMap: Map<string, { kp: number; ki: number; kd: number }>,
   use2DofRef = false
 ): { num: number[]; den: number[]; isNonlinear: boolean } {
+  const filterN = Math.max(10, block.params.filterN ?? 80);
   if (block.kind === 'lqr') {
     const gains = lqrGainsMap.get(block.id);
     if (gains) {
       return {
-        num: trimLeadingZeros([gains.kd, gains.kp, gains.ki]),
-        den: [1, 0],
+        ...buildFilteredPidTf(gains.kp, gains.ki, gains.kd, filterN),
         isNonlinear: false,
       };
     }
@@ -273,12 +283,8 @@ function getBlockTfResolved(
     const kd = p.kd ?? 0.8;
     const b = p.setpointWeightB ?? 0.8;
     const c = p.setpointWeightC ?? 0.5;
-    if (Math.abs(ki) < 1e-6 && Math.abs(kd) < 1e-6) {
-      return { num: [b * kp], den: [1], isNonlinear: false };
-    }
     return {
-      num: trimLeadingZeros([c * kd, b * kp, ki]),
-      den: [1, 0],
+      ...buildFilteredPidTf(kp, ki, kd, filterN, b, c),
       isNonlinear: false,
     };
   }
@@ -296,6 +302,8 @@ function createBlockRuntime(
     integral: block.params.initialCondition ?? 0,
     derivState: 0,
     prevInput: 0,
+    prevEd: 0,
+    prevDelayedInput: 0,
     lastOutput: 0,
     lastSampleTime: -1e9,
     delayBuffer: [],
@@ -334,7 +342,7 @@ function createBlockRuntime(
       return { ...base, mode: 'derivative' };
     case 'first_order_delay': {
       const k = block.params.gain ?? 1.5;
-      const tau = Math.max(0.01, block.params.tau ?? 0.45);
+      const tau = Math.max(1e-3, block.params.tau ?? 0.45);
       const td = Math.max(0, block.params.delayTau ?? 0.08);
       const len = td >= 0.5 * dt ? Math.max(1, Math.round(td / dt)) : 0;
       return {
@@ -393,7 +401,7 @@ function createBlockRuntime(
 
 function isStrictlyProperBlock(rt: BlockRuntime): boolean {
   if (rt.mode === 'lti' && rt.ss) return rt.ss.order > 0 && Math.abs(rt.ss.D) < 1e-10;
-  if (rt.mode === 'fopdt' || rt.mode === 'delay' || rt.mode === 'zoh' || rt.mode === 'integrator_antiwindup') {
+  if (rt.mode === 'fopdt' || rt.mode === 'delay' || rt.mode === 'integrator_antiwindup') {
     return true;
   }
   return false;
@@ -584,20 +592,36 @@ function advanceBlockRuntime(
   allow2DofRefWeight = false
 ) {
   const p = rt.block.params;
+  const isFirstStep = t < 0.5 * dt;
+  const uNextPred = predictIntervalEnd(prevInputVal, inputVal, isFirstStep);
+
   switch (rt.mode) {
     case 'lti':
-      if (rt.ss) stepCanonicalSS(rt.ss, prevInputVal, inputVal, dt, solver);
+      if (rt.ss) {
+        if (solver === 'Euler') {
+          stepCanonicalSS(rt.ss, inputVal, inputVal, dt, solver);
+        } else {
+          stepCanonicalSS(rt.ss, inputVal, uNextPred, dt, solver);
+        }
+      }
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
 
     case 'fopdt': {
       const delayedCurr = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : inputVal;
+      const delayedNext =
+        rt.delayBuffer.length >= 2
+          ? rt.delayBuffer[(rt.delayWriteIdx + 1) % rt.delayBuffer.length]
+          : rt.delayBuffer.length === 1
+            ? inputVal
+            : uNextPred;
       if (rt.delayBuffer.length > 0) {
         rt.delayBuffer[rt.delayWriteIdx] = inputVal;
         rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
       }
-      if (rt.ss) stepCanonicalSS(rt.ss, delayedCurr, delayedCurr, dt, solver);
+      if (rt.ss) stepCanonicalSS(rt.ss, delayedCurr, delayedNext, dt, solver);
+      rt.prevDelayedInput = delayedCurr;
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
@@ -608,8 +632,15 @@ function advanceBlockRuntime(
       const use2Dof = rt.block.kind === 'pid_2dof' && allow2DofRefWeight;
       const c = use2Dof ? p.setpointWeightC ?? 0.5 : 1.0;
       const ed = use2Dof ? c * rRef - (rRef - inputVal) : inputVal;
-      rt.integral += 0.5 * (inputVal + prevInputVal) * dt;
-      rt.derivState += (ed - rt.derivState) * (1 - Math.exp(-N * dt));
+      const edNext = predictIntervalEnd(rt.prevEd, ed, isFirstStep);
+      const alpha = N * dt;
+      const expNeg = Math.exp(-alpha);
+      const oneMinusExp = 1 - expNeg;
+      const rampWeight = alpha > 1e-4 ? 1 - oneMinusExp / alpha : 0.5 * alpha;
+      rt.integral += 0.5 * (inputVal + uNextPred) * dt;
+      rt.derivState =
+        rt.derivState * expNeg + ed * oneMinusExp + (edNext - ed) * rampWeight;
+      rt.prevEd = ed;
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
@@ -651,26 +682,37 @@ function advanceBlockRuntime(
       const ki = p.ki ?? 2.0;
       const kd = p.kd ?? 0.0;
       const N = Math.max(5, p.filterN ?? 60);
-      const nextInt = rt.integral + 0.5 * (ePred + rt.prevInput) * dt;
+      const ePredNext = predictIntervalEnd(rt.prevInput, ePred, isFirstStep);
+      const nextInt = rt.integral + 0.5 * (ePred + ePredNext) * dt;
       const dTerm = kd * N * (ePred - rt.derivState);
       const unsat = kp * ePred + ki * nextInt + dTerm;
       if (!((unsat > uMax && ePred > 0) || (unsat < uMin && ePred < 0))) {
         rt.integral = nextInt;
       }
-      rt.derivState += (ePred - rt.derivState) * (1 - Math.exp(-N * dt));
+      const alpha = N * dt;
+      const expNeg = Math.exp(-alpha);
+      const oneMinusExp = 1 - expNeg;
+      const rampWeight = alpha > 1e-4 ? 1 - oneMinusExp / alpha : 0.5 * alpha;
+      rt.derivState =
+        rt.derivState * expNeg + ePred * oneMinusExp + (ePredNext - ePred) * rampWeight;
       rt.prevInput = ePred;
       if (rt.delayBuffer.length > 0) {
         rt.delayBuffer[rt.delayWriteIdx] = yModel;
         rt.delayWriteIdx = (rt.delayWriteIdx + 1) % rt.delayBuffer.length;
       }
-      if (rt.modelSs) stepCanonicalSS(rt.modelSs, rt.lastOutput, outputVal, dt, solver);
+      if (rt.modelSs) stepCanonicalSS(rt.modelSs, outputVal, outputVal, dt, solver);
       rt.lastOutput = outputVal;
       break;
     }
 
     case 'sliding_mode': {
       const N = Math.max(10, p.filterN ?? 60);
-      rt.derivState += (inputVal - rt.derivState) * (1 - Math.exp(-N * dt));
+      const alpha = N * dt;
+      const expNeg = Math.exp(-alpha);
+      const oneMinusExp = 1 - expNeg;
+      const rampWeight = alpha > 1e-4 ? 1 - oneMinusExp / alpha : 0.5 * alpha;
+      rt.derivState =
+        rt.derivState * expNeg + inputVal * oneMinusExp + (uNextPred - inputVal) * rampWeight;
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
@@ -680,9 +722,9 @@ function advanceBlockRuntime(
       const k = p.gain ?? 1.0;
       const lo = p.satMin ?? -5;
       const hi = p.satMax ?? 5;
-      const nextInt = rt.integral + 0.5 * (inputVal + prevInputVal) * dt;
+      const nextInt = rt.integral + 0.5 * (inputVal + uNextPred) * dt;
       const nextOut = k * nextInt;
-      if (!((nextOut > hi && inputVal > 0) || (nextOut < lo && inputVal < 0))) {
+      if (!((nextOut > hi && k * inputVal > 0) || (nextOut < lo && k * inputVal < 0))) {
         rt.integral = nextInt;
       }
       rt.prevInput = inputVal;
@@ -692,7 +734,12 @@ function advanceBlockRuntime(
 
     case 'derivative': {
       const N = Math.max(5, p.filterN ?? 50);
-      rt.derivState += (inputVal - rt.derivState) * (1 - Math.exp(-N * dt));
+      const alpha = N * dt;
+      const expNeg = Math.exp(-alpha);
+      const oneMinusExp = 1 - expNeg;
+      const rampWeight = alpha > 1e-4 ? 1 - oneMinusExp / alpha : 0.5 * alpha;
+      rt.derivState =
+        rt.derivState * expNeg + inputVal * oneMinusExp + (uNextPred - inputVal) * rampWeight;
       rt.prevInput = inputVal;
       rt.lastOutput = outputVal;
       break;
@@ -1229,11 +1276,11 @@ function reduceMultiLoopSymbolic(
       if (toBlk.kind === 'pid_2dof') {
         const tfRef = getBlockTfResolved(toBlk, lqrGainsMap, true);
         const tfFb = getBlockTfResolved(toBlk, lqrGainsMap, false);
-        const diffNum = cleanPoly(
-          polySub(polyMul(tfRef.num, tfFb.den), polyMul(tfFb.num, tfRef.den))
+        const diffRat = normRat(
+          polySub(polyMul(tfRef.num, tfFb.den), polyMul(tfFb.num, tfRef.den)),
+          polyMul(tfRef.den, tfFb.den)
         );
-        const diffDen = cleanPoly(polyMul(tfRef.den, tfFb.den));
-        const { q } = polyDivExact(polyMul(blockD[toIdx], diffNum), diffDen);
+        const { q } = polyDivExact(polyMul(blockD[toIdx], diffRat.num), diffRat.den);
         const corr = rSignAtOuter === -1 ? polyScale(q, -1) : q;
         Rcl[toIdx] = cleanPoly(polyAdd(Rcl[toIdx], corr));
       }
@@ -1544,7 +1591,7 @@ export function analyzeDiagramGraph(
   }
 
   // 5. General Topological Signal-Flow Time-Domain Hybrid ODE Solver
-  const dt = solver === 'Tustin' ? 0.001 : solver === 'RK4' ? 0.0005 : solver === 'Euler' ? 0.0005 : 0.001;
+  const dt = solver === 'RK45' ? 0.00025 : solver === 'Tustin' ? 0.0005 : solver === 'RK4' ? 0.0005 : 0.0005;
   const totalT = Math.max(2.5, simTime);
   const steps = Math.min(20000, Math.round(totalT / dt));
   const actualDt = totalT / steps;
