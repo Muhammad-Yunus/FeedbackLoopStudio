@@ -1,5 +1,6 @@
 import { BLOCK_CATALOG, SINK_KINDS, SOURCE_KINDS } from '../data/defaultDiagram';
-import { formatPoly } from './controlMath';
+import { computeNyquistCriteria, findPolyRoots, formatPoly } from './controlMath';
+import { summarizeStepTelemetry } from './controlKnowledgeGraph';
 import type {
   BlockKind,
   BlockParams,
@@ -282,6 +283,18 @@ export function serializeDiagramStateForAi(
   disturbance: DisturbanceConfig,
   analysis: StabilityAnalysis
 ) {
+  const formatComplexList = (arr: { re: number; im: number }[]) =>
+    arr.map((p) =>
+      Math.abs(p.im) > 1e-3
+        ? `${p.re.toFixed(2)}${p.im >= 0 ? '+' : ''}${p.im.toFixed(2)}j`
+        : `${p.re.toFixed(2)}`
+    );
+
+  const openLoopPoles = findPolyRoots(analysis.openLoopDen);
+  const openLoopZeros = findPolyRoots(analysis.openLoopNum);
+  const nyquistCriteria = computeNyquistCriteria(analysis.openLoopDen, analysis.closedLoopPoles);
+  const { timeSeriesSummary, topologyDiagnostics } = summarizeStepTelemetry(blocks, wires, analysis);
+
   return {
     projectFilename,
     solver,
@@ -306,15 +319,23 @@ export function serializeDiagramStateForAi(
       hasFeedbackLoop: analysis.compiled.hasFeedbackLoop,
       isMultiLoop: analysis.compiled.isMultiLoop,
       hasFeedforward: analysis.compiled.hasFeedforward,
+      isStepLike: analysis.compiled.isStepLike,
       loopCount: analysis.compiled.loopCount,
       forwardPath: analysis.compiled.forwardBlockIds,
       feedbackPath: analysis.compiled.feedbackBlockIds,
       nonlinearBlocks: analysis.compiled.nonlinearBlocks,
+      controllerEffectiveParams: {
+        kp: analysis.compiled.effectiveKp,
+        ki: analysis.compiled.effectiveKi,
+        kd: analysis.compiled.effectiveKd,
+        sensorGain: analysis.compiled.effectiveSensorGain,
+      },
       openLoopL: `(${formatPoly(analysis.openLoopNum)}) / (${formatPoly(analysis.openLoopDen)})`,
       closedLoopT: `(${formatPoly(analysis.closedLoopNum)}) / (${formatPoly(analysis.closedLoopDen)})`,
     },
     metrics: {
       isStable: analysis.isStable,
+      isStepLike: analysis.compiled.isStepLike,
       overshootPct: Number(analysis.overshootPct.toFixed(2)),
       settlingTimeSec: Number(analysis.settlingTime.toFixed(3)),
       riseTimeSec: Number(analysis.riseTime.toFixed(3)),
@@ -330,13 +351,17 @@ export function serializeDiagramStateForAi(
       gainCrossoverRadPerSec: Number.isFinite(analysis.gainCrossoverFreq)
         ? Number(analysis.gainCrossoverFreq.toFixed(2))
         : 0,
+      phaseCrossoverRadPerSec: Number.isFinite(analysis.phaseCrossoverFreq)
+        ? Number(analysis.phaseCrossoverFreq.toFixed(2))
+        : 0,
       dampingRatio: Number(analysis.dampingRatio.toFixed(3)),
       naturalFreqRadPerSec: Number(analysis.naturalFreq.toFixed(2)),
-      closedLoopPoles: analysis.closedLoopPoles.map((p) =>
-        Math.abs(p.im) > 1e-3
-          ? `${p.re.toFixed(2)}${p.im >= 0 ? '+' : ''}${p.im.toFixed(2)}j`
-          : `${p.re.toFixed(2)}`
-      ),
+      nyquistCriteria,
+      openLoopPoles: formatComplexList(openLoopPoles),
+      openLoopZeros: formatComplexList(openLoopZeros),
+      closedLoopPoles: formatComplexList(analysis.closedLoopPoles),
     },
+    timeSeriesSummary,
+    topologyDiagnostics,
   };
 }

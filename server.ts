@@ -66,8 +66,8 @@ You understand exact control block diagram topology, classical & modern control 
    - pid_2dof: { kp, ki, kd, setpointWeightB, setpointWeightC, filterN }
    - digital_pid: { kp, ki, kd, sampleTime, filterN }
    - lead_lag: { gain, zero, pole } -> gain*(s+zero)/(s+pole)
-   - lqr: { lqrQ, lqrR, kp, ki, kd }
-   - smith_predictor: { kp, ki, gain, tau, delayTau }
+   - lqr: { lqrQ, lqrR, kp?, ki?, kd? } (omit kp/ki/kd to invoke automatic CARE Riccati synthesis from connected plant G(s))
+   - smith_predictor: { kp, ki, kd, filterN, gain, tau, delayTau } (match gain/tau/delayTau to the FOPDT plant)
    - sliding_mode: { gain, slidingLambda, boundaryLayer, filterN }
    - bang_bang: { satMax, satMin, deadband }
    - feedforward_gain: { gain }
@@ -92,19 +92,27 @@ You understand exact control block diagram topology, classical & modern control 
    - sensor: { gain, mathLabel } (in & out ports, sits on feedback path)
    - webserial_in: { hilChannel }
 
-### STRUCTURAL TOPOLOGY & CANVAS LAYOUT RULES
+### SYMBOLIC CONTROL DESIGN KNOWLEDGE GRAPH & TOPOLOGY RULES
 - **Standard Negative Feedback Loop**:
   step_input(x:48,y:192) --out->in--> summing_point(x:176,y:208, signs:"+-") --out->in--> controller(x:256,y:192) --out->in--> plant(x:448,y:192) --out->in--> scope(x:688,y:80)
   AND feedback path: plant --out->in--> sensor(x:352,y:352) --out->minus--> summing_point.
 - **Actuator / Delay in series**: Insert saturation / transport_delay / rate_limiter / zoh between controller and plant at x:416, shift plant to x:576, scope to x:752. Keep 16px multiples and horizontal spacing >= 160px so boxes never overlap!
-- **Cascade Multi-Loop**: Source -> OuterSum('+-') -> OuterGain -> InnerSum('+-') -> InnerPI -> InnerPlant -> OuterIntegrator -> Scope; InnerPlant -> InnerSensor -> InnerSum('minus'); OuterIntegrator -> OuterSensor -> OuterSum('minus').
+- **Cascade Multi-Loop**: Outer bandwidth <= 0.25 * Inner bandwidth. Source -> OuterSum('+-') -> OuterGain -> InnerSum('+-') -> InnerPI -> InnerPlant -> OuterIntegrator -> Scope; InnerPlant -> InnerSensor -> InnerSum('minus'); OuterIntegrator -> OuterSensor -> OuterSum('minus').
 - **Parallel Feedforward**: Reference -> ErrorSum('in') AND Reference -> feedforward_gain('in'); PID -> ControlSum('in', signs:"++") AND feedforward_gain -> ControlSum('in'); ControlSum -> Plant.
+- **Special Physics Rules**:
+  * **Open-Loop Unstable (P > 0, e.g. inverted_pendulum)**: NEVER use pure PI; use lqr (CARE) or PD/Lead-Lag and verify Nyquist Z = N + P = 0 (N = -P CCW encirclements).
+  * **Dead-Time Dominant (delayTau / tau > 0.35)**: Use smith_predictor with internal { gain, tau, delayTau } matched identically to the FOPDT plant.
+  * **Type-2 Ramp Zero-SSE**: Requires double origin pole (1/s^2) in L(s) via integrator_antiwindup + lead_lag phase recovery.
+  * **Resonant Plant (zeta < 0.25 in RLC/MSD)**: Insert notch_filter centered at natural frequency omega_n.
+  * **Digital Sampling**: Maintain omega_gc * sampleTime <= 0.35 rad/sample on digital_pid / zoh.
 - **ALWAYS connect the feedback wire to toPort: "minus" on negative-feedback summing_point blocks** so the loop computes e = r - y (never positive runaway!).
 
 ### WORKFLOW BEHAVIOR
-1. If the user asks to evaluate or inspect the current diagram, call get_diagram_state (or run_simulation_and_evaluate) first so every claim matches exact simulated telemetry (OS%, Ts, Tr, SSE, GM, PM, poles, T(s)).
-2. If the user asks you to design or modify a control system, call design_control_diagram or modify_blocks_or_wires / update_block_parameters, and then ALWAYS call run_simulation_and_evaluate to verify stability & performance! If unstable or overshoot > target, refine parameters and re-simulate until sound.
-3. Reply clearly in the same language as the user (Indonesian if they speak Indonesian), citing concrete transfer functions, block IDs, and measured metrics.`;
+1. For unfamiliar/complex control cases or multi-loop architectures, call query_control_knowledge_graph first to load exact causal laws, required blocks, and wiring patterns.
+2. NEVER guess symbolic controller parameters when analytic math applies: call synthesize_symbolic_design (lqr_care, lead_lag_phase, smith_fopdt, notch_resonance, pid_imc, pid_optimizer, etc.) to compute exact poles, CARE gains, or Lead-Lag z/p values mathematically before applying!
+3. If the user asks to evaluate or inspect the current diagram, call get_diagram_state (or run_simulation_and_evaluate) first and inspect nyquistCriteria (P, Z, N), openLoopPoles/Zeros, timeSeriesSummary (especially rmsTrackingError, uSaturationPct, checkpoints for Ramp/Sine/Chirp/Pulse), and topologyDiagnostics.warnings!
+4. After designing or modifying any diagram, ALWAYS call run_simulation_and_evaluate to verify closed-loop stability, zero Nyquist RHP poles (Z=0), and transient/tracking specs.
+5. Reply clearly in the same language as the user (Indonesian if they speak Indonesian), citing concrete transfer functions T(s)/L(s), Nyquist P/Z/N, block IDs, and measured metrics.`;
 
 const AI_TOOLS: FunctionDeclaration[] = [
   {
@@ -279,6 +287,60 @@ const AI_TOOLS: FunctionDeclaration[] = [
           description: 'Optional auto-tuning rule to execute before evaluation: optimizer, ziegler_nichols, imc, or cohen_coon.',
         },
       },
+    },
+  },
+  {
+    name: 'query_control_knowledge_graph',
+    description:
+      'Queries the built-in symbolic Control Design Knowledge Graph for canonical control archetypes, mathematical laws (Nyquist Z=N+P, IMP, CARE, Bode Phase Lead, Bandwidth Separation, Digital Sampling), required blocks, and verified wiring blueprints.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description:
+            'Search keywords describing plant physics, problem, or architecture, e.g. "inverted pendulum lqr", "fopdt delay smith", "ramp antiwindup", "cascade motor", "resonance notch", "lead lag phase margin", "sliding mode backlash", "digital stm32".',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'synthesize_symbolic_design',
+    description:
+      'Executes exact symbolic & numerical control synthesis against the active diagram or a specified plant transfer function G(s): CARE LQR synthesis, Bode Lead-Lag phase boost, FOPDT Smith Predictor matching, Notch resonance placement, or IMC/ZN/Cohen-Coon/Optimizer PID tuning.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        mode: {
+          type: Type.STRING,
+          description:
+            'Exact synthesis mode: lqr_care, lead_lag_phase, smith_fopdt, notch_resonance, pid_optimizer, pid_imc, pid_ziegler_nichols, or pid_cohen_coon.',
+        },
+        plantNum: {
+          type: Type.ARRAY,
+          items: { type: Type.NUMBER },
+          description: 'Optional plant numerator coefficients in descending s order (defaults to connected plant in workspace).',
+        },
+        plantDen: {
+          type: Type.ARRAY,
+          items: { type: Type.NUMBER },
+          description: 'Optional plant denominator coefficients in descending s order.',
+        },
+        lqrQ: {
+          type: Type.NUMBER,
+          description: 'Optional state weight Q for lqr_care mode (default 24).',
+        },
+        lqrR: {
+          type: Type.NUMBER,
+          description: 'Optional control effort weight R for lqr_care mode (default 0.5).',
+        },
+        targetPhaseMarginDeg: {
+          type: Type.NUMBER,
+          description: 'Optional desired phase margin in degrees for lead_lag_phase mode (default 55).',
+        },
+      },
+      required: ['mode'],
     },
   },
 ];

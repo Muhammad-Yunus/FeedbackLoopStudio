@@ -1,11 +1,14 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Sparkle16Regular,
   Dismiss16Regular,
   Pin16Regular,
   PinOff16Regular,
+  ArrowDownload16Regular,
+  FullScreenMaximize16Regular,
 } from '@fluentui/react-icons';
 import { BodePlotChart, StepResponseChart } from './StepBodeCharts';
+import { downloadSvgElementAsPng, sanitizeFileStem } from '../engine/imageExporter';
 import type { HilMode, RobustnessSweepResult, StabilityAnalysis, StepPoint } from '../types/control';
 
 interface RightInspectorPanelProps {
@@ -24,6 +27,8 @@ interface RightInspectorPanelProps {
   onChangeKd: (val: number) => void;
   onApplyTuning: () => void;
   onOpenNyquist: () => void;
+  onExpandCharts?: (focus: 'both' | 'step' | 'bode') => void;
+  projectFilename?: string;
   showCopilotCard: boolean;
   onCloseCopilotCard: () => void;
   aiRecommendationText: string;
@@ -103,18 +108,27 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onChangeKd,
   onApplyTuning,
   onOpenNyquist,
+  onExpandCharts,
+  projectFilename = 'Control_System.csd',
   showCopilotCard,
   onCloseCopilotCard,
   aiRecommendationText,
   hilMode = 'simulated',
   hilTelemetry,
 }) => {
+  const stepChartWrapRef = useRef<HTMLDivElement>(null);
+  const bodeChartWrapRef = useRef<HTMLDivElement>(null);
+
   const deltaOs = baselineAnalysis
     ? analysis.overshootPct - baselineAnalysis.overshootPct
     : null;
   const deltaTs = baselineAnalysis
     ? analysis.settlingTime - baselineAnalysis.settlingTime
     : null;
+
+  const fileStem = sanitizeFileStem(projectFilename);
+  const stepSubtitle = `OS: ${analysis.overshootPct.toFixed(1)}% | Ts: ${analysis.settlingTime.toFixed(2)}s | SSE: ${analysis.steadyStateError.toFixed(3)} | Sim: ${simTime.toFixed(1)}s`;
+  const bodeSubtitle = `PM: ${Number.isFinite(analysis.phaseMarginDeg) ? `${analysis.phaseMarginDeg.toFixed(1)}°` : '∞°'} | GM: ${Number.isFinite(analysis.gainMarginDb) ? `${analysis.gainMarginDb.toFixed(1)} dB` : '∞ dB'} | ωgc: ${analysis.gainCrossoverFreq > 0 ? `${analysis.gainCrossoverFreq.toFixed(2)} rad/s` : 'N/A'}`;
 
   return (
     <aside
@@ -157,24 +171,57 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
         {/* Sub-section 1: Scope - Step Response */}
         <div>
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-[11px] font-semibold text-[#242424]">
-              Scope - Step Response
-            </span>
-            <span className="text-[9.5px] text-[#616161]">Click plot for A/B cursors</span>
+          <div className="flex items-center justify-between mb-1 gap-1.5">
+            <div className="min-w-0">
+              <span className="text-[11px] font-semibold text-[#242424] block leading-tight">
+                Scope - Step Response
+              </span>
+              <span className="text-[9.5px] text-[#616161] block leading-tight">
+                Click plot for A/B cursors
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void downloadSvgElementAsPng({
+                    containerOrSvg: stepChartWrapRef.current,
+                    filename: `${fileStem}_step_response.png`,
+                    title: `${projectFilename} — ${analysis.compiled.isStepLike ? 'Step Response' : 'Time Response'}`,
+                    subtitle: stepSubtitle,
+                  });
+                }}
+                title="Download Step Response chart as PNG"
+                className="w-[22px] h-[22px] rounded-[4px] border border-[#E0E0E0] bg-white hover:bg-[#F3F3F3] text-[#616161] hover:text-[#242424] flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <ArrowDownload16Regular className="w-3.5 h-3.5" />
+              </button>
+              {onExpandCharts && (
+                <button
+                  type="button"
+                  onClick={() => onExpandCharts('step')}
+                  title="Expand Step Response chart"
+                  className="w-[22px] h-[22px] rounded-[4px] border border-[#E0E0E0] bg-white hover:bg-[#EBF3FC] hover:border-[#B3D6F2] text-[#616161] hover:text-[#0078D4] flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  <FullScreenMaximize16Regular className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
-          <StepResponseChart
-            stepData={analysis.stepData}
-            overshootPct={analysis.overshootPct}
-            peakTime={analysis.peakTime}
-            peakValue={analysis.peakValue}
-            settlingTime={analysis.settlingTime}
-            maxTime={simTime}
-            isStepLike={analysis.compiled.isStepLike}
-            baselineStepData={baselineAnalysis?.stepData ?? null}
-            robustnessEnvelope={robustnessResult?.envelope ?? null}
-            hardwareStepData={hardwareStepData}
-          />
+          <div ref={stepChartWrapRef}>
+            <StepResponseChart
+              stepData={analysis.stepData}
+              overshootPct={analysis.overshootPct}
+              peakTime={analysis.peakTime}
+              peakValue={analysis.peakValue}
+              settlingTime={analysis.settlingTime}
+              maxTime={simTime}
+              isStepLike={analysis.compiled.isStepLike}
+              baselineStepData={baselineAnalysis?.stepData ?? null}
+              robustnessEnvelope={robustnessResult?.envelope ?? null}
+              hardwareStepData={hardwareStepData}
+            />
+          </div>
 
           {baselineAnalysis && deltaOs !== null && deltaTs !== null && (
             <div className="mt-1.5 px-2 py-1 rounded-[4px] bg-[#F5F5F5] border border-[#E5E5E5] font-mono-code text-[10px] text-[#424242] flex items-center justify-between tabular-nums">
@@ -202,12 +249,43 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
         {/* Sub-section 2: Bode Plot */}
         <div>
-          <div className="text-[11px] font-semibold text-[#242424] mb-1">Bode Plot</div>
-          <BodePlotChart
-            bodeData={analysis.bodeData}
-            phaseMarginDeg={analysis.phaseMarginDeg}
-            gainCrossoverFreq={analysis.gainCrossoverFreq}
-          />
+          <div className="flex items-center justify-between mb-1 gap-1.5">
+            <span className="text-[11px] font-semibold text-[#242424]">Bode Plot</span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void downloadSvgElementAsPng({
+                    containerOrSvg: bodeChartWrapRef.current,
+                    filename: `${fileStem}_bode_plot.png`,
+                    title: `${projectFilename} — Bode Magnitude & Phase`,
+                    subtitle: bodeSubtitle,
+                  });
+                }}
+                title="Download Bode Plot chart as PNG"
+                className="w-[22px] h-[22px] rounded-[4px] border border-[#E0E0E0] bg-white hover:bg-[#F3F3F3] text-[#616161] hover:text-[#242424] flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <ArrowDownload16Regular className="w-3.5 h-3.5" />
+              </button>
+              {onExpandCharts && (
+                <button
+                  type="button"
+                  onClick={() => onExpandCharts('bode')}
+                  title="Expand Bode Plot chart"
+                  className="w-[22px] h-[22px] rounded-[4px] border border-[#E0E0E0] bg-white hover:bg-[#EBF3FC] hover:border-[#B3D6F2] text-[#616161] hover:text-[#0078D4] flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  <FullScreenMaximize16Regular className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+          <div ref={bodeChartWrapRef}>
+            <BodePlotChart
+              bodeData={analysis.bodeData}
+              phaseMarginDeg={analysis.phaseMarginDeg}
+              gainCrossoverFreq={analysis.gainCrossoverFreq}
+            />
+          </div>
         </div>
       </div>
 

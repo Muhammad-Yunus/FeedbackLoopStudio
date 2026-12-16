@@ -39,11 +39,17 @@ import {
   runRobustnessSweep,
   tuneWithRule,
 } from './engine/graphSolver';
+import { downloadCanvasDesignAsPng } from './engine/imageExporter';
 import {
   normalizeAiBlocksAndWires,
   sanitizeBlockParams,
   serializeDiagramStateForAi,
 } from './engine/aiDiagramBuilder';
+import {
+  queryControlKnowledgeGraph,
+  synthesizeSymbolicControlDesign,
+  type SynthesisMode,
+} from './engine/controlKnowledgeGraph';
 import type {
   ActivityTabId,
   AiChatMessage,
@@ -297,6 +303,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [expandedPlotsOpen, setExpandedPlotsOpen] = useState(false);
+  const [expandedPlotsFocus, setExpandedPlotsFocus] = useState<'both' | 'step' | 'bode'>('both');
 
   const pushSnapshot = useCallback(() => {
     diagramMutationEpochRef.current += 1;
@@ -1190,6 +1197,71 @@ export default function App() {
                   },
                 },
               });
+            } else if (name === 'query_control_knowledge_graph') {
+              setAiActiveToolStatus('Querying symbolic control knowledge graph...');
+              const qStr = typeof args.query === 'string' ? args.query : '';
+              const kgResult = queryControlKnowledgeGraph(qStr);
+              executedBadges.push({
+                toolName: name,
+                label: 'Queried Knowledge Graph',
+                detail: kgResult.matchedCases.map((c) => c.id).join(' · ') || 'General archetypes',
+                status: 'ok',
+              });
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: { ok: true, ...kgResult },
+                },
+              });
+            } else if (name === 'synthesize_symbolic_design') {
+              setAiActiveToolStatus('Synthesizing symbolic control parameters...');
+              const validModes: SynthesisMode[] = [
+                'lqr_care',
+                'lead_lag_phase',
+                'smith_fopdt',
+                'notch_resonance',
+                'pid_optimizer',
+                'pid_imc',
+                'pid_ziegler_nichols',
+                'pid_cohen_coon',
+              ];
+              const rawMode = String(args.mode ?? 'pid_optimizer') as SynthesisMode;
+              const mode: SynthesisMode = validModes.includes(rawMode) ? rawMode : 'pid_optimizer';
+              const parseNumArr = (v: unknown) =>
+                Array.isArray(v)
+                  ? v.map(Number).filter((x) => Number.isFinite(x))
+                  : undefined;
+              const synthResult = synthesizeSymbolicControlDesign({
+                mode,
+                blocks: workingBlocks,
+                wires: workingWires,
+                solver: workingSolver,
+                plantNum: parseNumArr(args.plantNum),
+                plantDen: parseNumArr(args.plantDen),
+                lqrQ: typeof args.lqrQ === 'number' ? args.lqrQ : undefined,
+                lqrR: typeof args.lqrR === 'number' ? args.lqrR : undefined,
+                targetPhaseMarginDeg:
+                  typeof args.targetPhaseMarginDeg === 'number'
+                    ? args.targetPhaseMarginDeg
+                    : undefined,
+                currentOpenLoopNum: workingAnalysis.openLoopNum,
+                currentOpenLoopDen: workingAnalysis.openLoopDen,
+              });
+              appendLog('AI', `AI ran symbolic synthesis (${mode}).`);
+              executedBadges.push({
+                toolName: name,
+                label: `Symbolic Synthesis (${mode})`,
+                detail: JSON.stringify(synthResult.recommendedParams ?? {}).slice(0, 72),
+                status: 'ok',
+              });
+              fnResponses.push({
+                functionResponse: {
+                  id: call.id,
+                  name,
+                  response: { ok: true, ...synthResult },
+                },
+              });
             } else {
               fnResponses.push({
                 functionResponse: {
@@ -1744,6 +1816,7 @@ export default function App() {
       setSidebarCollapsed(false);
     }
     if (tab === 'plots') {
+      setExpandedPlotsFocus('both');
       setExpandedPlotsOpen(true);
     }
   };
@@ -1907,6 +1980,24 @@ export default function App() {
             onChangeDisturbance={setDisturbance}
             robustnessEnabled={robustnessEnabled}
             onToggleRobustness={() => setRobustnessEnabled((r) => !r)}
+            onExportCanvasImage={() => {
+              const ok = downloadCanvasDesignAsPng({
+                blocks,
+                wires,
+                projectFilename,
+                closedLoopExpr: `(${formatPoly(analysis.closedLoopNum)}) / (${formatPoly(analysis.closedLoopDen)})`,
+                solver,
+                liveErrorVal,
+                phaseMarginDeg: analysis.phaseMarginDeg,
+                gainMarginDb: analysis.gainMarginDb,
+                settlingTime: analysis.settlingTime,
+                overshootPct: analysis.overshootPct,
+                stepData: analysis.stepData,
+              });
+              if (ok) {
+                appendLog('INFO', `Downloaded canvas design system image (${projectFilename}).`);
+              }
+            }}
           />
 
           <BottomDockPanel
@@ -1955,6 +2046,11 @@ export default function App() {
           onChangeKd={(v) => updatePidGain('kd', v)}
           onApplyTuning={handleApplyTuning}
           onOpenNyquist={() => setNyquistOpen(true)}
+          onExpandCharts={(focus) => {
+            setExpandedPlotsFocus(focus);
+            setExpandedPlotsOpen(true);
+          }}
+          projectFilename={projectFilename}
           showCopilotCard={showCopilotCard}
           onCloseCopilotCard={() => setShowCopilotCard(false)}
           aiRecommendationText={aiRecommendationText}
@@ -2026,6 +2122,8 @@ export default function App() {
         }}
         analysis={analysis}
         simTime={simTime}
+        initialFocus={expandedPlotsFocus}
+        projectFilename={projectFilename}
         baselineStepData={baselineAnalysis?.stepData ?? null}
         robustnessEnvelope={robustnessResult?.envelope ?? null}
         hardwareStepData={hilMode === 'physical' && hardwareTrace.length > 1 ? hardwareTrace : null}

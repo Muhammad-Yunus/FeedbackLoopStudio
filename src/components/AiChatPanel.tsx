@@ -186,8 +186,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           {projectFilename} · {blockCount} blocks
         </span>
         <span className="font-mono-code text-[10.5px] whitespace-nowrap shrink-0">
-          OS {analysis.overshootPct.toFixed(1)}% · PM{' '}
-          {formatPhaseMargin(analysis.phaseMarginDeg)} ·{' '}
+          {analysis.compiled.isStepLike
+            ? `OS ${analysis.overshootPct.toFixed(1)}%`
+            : `SSE ${analysis.steadyStateError.toFixed(3)}`}{' '}
+          · PM {formatPhaseMargin(analysis.phaseMarginDeg)} ·{' '}
           <span className={analysis.isStable ? 'text-[#107C10] font-semibold' : 'text-[#C42B1C] font-semibold'}>
             {analysis.isStable ? 'Stable' : 'Unstable'}
           </span>

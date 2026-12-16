@@ -7,6 +7,7 @@ import {
   Grid16Regular,
   Flash16Regular,
   ShieldCheckmark16Regular,
+  Image16Regular,
 } from '@fluentui/react-icons';
 import { formatPoly, getBlockTransferFunction, parsePolyInput, solveLqrServoGains } from '../engine/controlMath';
 import type {
@@ -53,6 +54,7 @@ interface DiagramCanvasProps {
   onChangeDisturbance: (d: DisturbanceConfig) => void;
   robustnessEnabled: boolean;
   onToggleRobustness: () => void;
+  onExportCanvasImage?: () => void;
 }
 
 const SOLVER_LABELS: Record<SolverMethod, string> = {
@@ -117,6 +119,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   onChangeDisturbance,
   robustnessEnabled,
   onToggleRobustness,
+  onExportCanvasImage,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [solverMenuOpen, setSolverMenuOpen] = useState(false);
@@ -594,6 +597,20 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
           >
             <ArrowCounterclockwise16Regular className="w-3.5 h-3.5" />
           </button>
+          {onExportCanvasImage && (
+            <>
+              <span className="h-3 w-[1px] bg-[#E0E0E0] mx-0.5" />
+              <button
+                type="button"
+                onClick={onExportCanvasImage}
+                title="Download Canvas Design System schematic as PNG"
+                className="px-1.5 py-0.5 hover:bg-[#EBF3FC] rounded text-[#242424] hover:text-[#0078D4] font-medium flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <Image16Regular className="w-3.5 h-3.5" />
+                <span className="text-[10.5px]">Download Canvas</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 

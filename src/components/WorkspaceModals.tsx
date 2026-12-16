@@ -1,6 +1,11 @@
-import React, { useState } from 'react';
-import { Dismiss16Regular } from '@fluentui/react-icons';
+import React, { useEffect, useRef, useState } from 'react';
+import { Dismiss16Regular, ArrowDownload16Regular } from '@fluentui/react-icons';
 import { BodePlotChart, StepResponseChart } from './StepBodeCharts';
+import {
+  downloadCombinedChartsPng,
+  downloadSvgElementAsPng,
+  sanitizeFileStem,
+} from '../engine/imageExporter';
 import { BLOCK_CATALOG } from '../data/defaultDiagram';
 import type { HilMode, SolverMethod, StabilityAnalysis } from '../types/control';
 
@@ -181,6 +186,8 @@ export const ExpandedPlotsModal: React.FC<{
   onClose: () => void;
   analysis: StabilityAnalysis;
   simTime: number;
+  initialFocus?: 'both' | 'step' | 'bode';
+  projectFilename?: string;
   baselineStepData?: StabilityAnalysis['stepData'] | null;
   robustnessEnvelope?: import('../types/control').RobustnessEnvelopePoint[] | null;
   hardwareStepData?: import('../types/control').StepPoint[] | null;
@@ -189,6 +196,8 @@ export const ExpandedPlotsModal: React.FC<{
   onClose,
   analysis,
   simTime,
+  initialFocus = 'both',
+  projectFilename = 'Control_System.csd',
   baselineStepData = null,
   robustnessEnvelope = null,
   hardwareStepData = null,
@@ -196,8 +205,23 @@ export const ExpandedPlotsModal: React.FC<{
   const [showRef, setShowRef] = useState(true);
   const [showControl, setShowControl] = useState(false);
   const [showError, setShowError] = useState(false);
+  const [viewMode, setViewMode] = useState<'both' | 'step' | 'bode'>(initialFocus);
+
+  const stepWrapRef = useRef<HTMLDivElement>(null);
+  const bodeWrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setViewMode(initialFocus);
+    }
+  }, [open, initialFocus]);
 
   if (!open) return null;
+
+  const fileStem = sanitizeFileStem(projectFilename);
+  const stepSubtitle = `OS: ${analysis.overshootPct.toFixed(1)}% | Ts: ${analysis.settlingTime.toFixed(2)}s | SSE: ${analysis.steadyStateError.toFixed(3)} | Sim: ${simTime.toFixed(1)}s`;
+  const bodeSubtitle = `PM: ${Number.isFinite(analysis.phaseMarginDeg) ? `${analysis.phaseMarginDeg.toFixed(1)}°` : '∞°'} | GM: ${Number.isFinite(analysis.gainMarginDb) ? `${analysis.gainMarginDb.toFixed(1)} dB` : '∞ dB'} | ωgc: ${analysis.gainCrossoverFreq > 0 ? `${analysis.gainCrossoverFreq.toFixed(2)} rad/s` : 'N/A'}`;
+  const combinedSubtitle = `${stepSubtitle}  |  ${bodeSubtitle}`;
 
   return (
     <div
@@ -206,82 +230,194 @@ export const ExpandedPlotsModal: React.FC<{
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[960px] bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-8 overflow-hidden"
+        className={`w-full ${
+          viewMode === 'both' ? 'max-w-[1160px]' : 'max-w-[900px]'
+        } max-h-[92vh] flex flex-col bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-8 overflow-hidden`}
       >
-        <div className="h-[42px] px-4 bg-[#F3F3F3] border-b border-[#E0E0E0] flex items-center justify-between">
-          <span className="text-[13.5px] font-semibold text-[#242424]">
+        <div className="h-[44px] px-4 bg-[#F3F3F3] border-b border-[#E0E0E0] flex items-center justify-between gap-3 shrink-0">
+          <span className="text-[13.5px] font-semibold text-[#242424] truncate">
             Simulation &amp; Scope Plots — High-Resolution Inspector
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#E5E5E5] cursor-pointer"
-          >
-            <Dismiss16Regular className="w-4 h-4" />
-          </button>
-        </div>
 
-        <div className="px-4 pt-3 flex flex-wrap items-center gap-4 text-[12px]">
-          <span className="font-semibold text-[#242424]">Signal Channels:</span>
-          <span className="text-[#0078D4] font-medium">● Output y(t)</span>
-          {hardwareStepData && hardwareStepData.length > 1 && (
-            <span className="text-[#107C10] font-medium">● STM32 HIL y_hw(t)</span>
-          )}
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showRef}
-              onChange={(e) => setShowRef(e.target.checked)}
-            />
-            <span className="text-[#616161]">Reference r(t)</span>
-          </label>
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showControl}
-              onChange={(e) => setShowControl(e.target.checked)}
-            />
-            <span className="text-[#C42B1C]">Control Effort u(t)</span>
-          </label>
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showError}
-              onChange={(e) => setShowError(e.target.checked)}
-            />
-            <span className="text-[#008272]">Error e(t)</span>
-          </label>
-          <span className="ml-auto text-[11px] text-[#616161]">
-            Click Step plot to place A / B measurement cursors
-          </span>
-        </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {/* View Filter */}
+            <div className="flex items-center bg-white border border-[#D1D1D1] rounded-[5px] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: 'both', label: 'Both Plots' },
+                  { id: 'step', label: 'Step / Time' },
+                  { id: 'bode', label: 'Bode Plot' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setViewMode(opt.id)}
+                  className={`px-2 py-0.5 rounded-[4px] font-medium cursor-pointer transition-colors ${
+                    viewMode === opt.id
+                      ? 'bg-[#0078D4] text-white'
+                      : 'text-[#616161] hover:text-[#242424] hover:bg-[#F5F5F5]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-        <div className="p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="border border-[#E0E0E0] rounded-[6px] p-3 bg-white">
-            <StepResponseChart
-              stepData={analysis.stepData}
-              overshootPct={analysis.overshootPct}
-              peakTime={analysis.peakTime}
-              peakValue={analysis.peakValue}
-              settlingTime={analysis.settlingTime}
-              maxTime={simTime}
-              isStepLike={analysis.compiled.isStepLike}
-              showRef={showRef}
-              showControl={showControl}
-              showError={showError}
-              baselineStepData={baselineStepData}
-              robustnessEnvelope={robustnessEnvelope}
-              hardwareStepData={hardwareStepData}
-              large
-            />
+            {viewMode === 'both' && (
+              <button
+                type="button"
+                onClick={() => {
+                  void downloadCombinedChartsPng({
+                    stepContainer: stepWrapRef.current,
+                    bodeContainer: bodeWrapRef.current,
+                    filename: `${fileStem}_charts_combined.png`,
+                    projectTitle: projectFilename,
+                    metricsSubtitle: combinedSubtitle,
+                  });
+                }}
+                className="h-[26px] px-2.5 rounded-[4px] bg-white border border-[#D1D1D1] hover:bg-[#EBF3FC] hover:border-[#B3D6F2] text-[#242424] hover:text-[#0078D4] text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                title="Download both Step Response & Bode Plot together as a single PNG"
+              >
+                <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                <span>Download All PNG</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#E5E5E5] cursor-pointer"
+            >
+              <Dismiss16Regular className="w-4 h-4" />
+            </button>
           </div>
-          <div className="border border-[#E0E0E0] rounded-[6px] p-3 bg-white">
-            <BodePlotChart
-              bodeData={analysis.bodeData}
-              phaseMarginDeg={analysis.phaseMarginDeg}
-              gainCrossoverFreq={analysis.gainCrossoverFreq}
-              large
-            />
+        </div>
+
+        <div className="overflow-y-auto">
+          {viewMode !== 'bode' && (
+            <div className="px-4 pt-3 flex flex-wrap items-center gap-4 text-[12px]">
+              <span className="font-semibold text-[#242424]">Signal Channels:</span>
+              <span className="text-[#0078D4] font-medium">● Output y(t)</span>
+              {hardwareStepData && hardwareStepData.length > 1 && (
+                <span className="text-[#107C10] font-medium">● STM32 HIL y_hw(t)</span>
+              )}
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showRef}
+                  onChange={(e) => setShowRef(e.target.checked)}
+                />
+                <span className="text-[#616161]">Reference r(t)</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showControl}
+                  onChange={(e) => setShowControl(e.target.checked)}
+                />
+                <span className="text-[#C42B1C]">Control Effort u(t)</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showError}
+                  onChange={(e) => setShowError(e.target.checked)}
+                />
+                <span className="text-[#008272]">Error e(t)</span>
+              </label>
+              <span className="ml-auto text-[11px] text-[#616161]">
+                Click Step plot to place A / B measurement cursors
+              </span>
+            </div>
+          )}
+
+          <div
+            className={`p-4 grid gap-4 ${
+              viewMode === 'both' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'
+            }`}
+          >
+            {viewMode !== 'bode' && (
+              <div className="border border-[#E0E0E0] rounded-[6px] p-3 bg-white flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#F0F0F0]">
+                  <span className="text-[11.5px] font-semibold text-[#242424]">
+                    {analysis.compiled.isStepLike ? 'Step Response' : 'Time Response'} —{' '}
+                    <span className="font-mono-code text-[10.5px] font-normal text-[#616161]">
+                      {stepSubtitle}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void downloadSvgElementAsPng({
+                        containerOrSvg: stepWrapRef.current,
+                        filename: `${fileStem}_step_response.png`,
+                        title: `${projectFilename} — ${analysis.compiled.isStepLike ? 'Step Response' : 'Time Response'}`,
+                        subtitle: stepSubtitle,
+                      });
+                    }}
+                    className="h-[24px] px-2 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[#242424] text-[10.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                    <span>Download PNG</span>
+                  </button>
+                </div>
+                <div ref={stepWrapRef}>
+                  <StepResponseChart
+                    stepData={analysis.stepData}
+                    overshootPct={analysis.overshootPct}
+                    peakTime={analysis.peakTime}
+                    peakValue={analysis.peakValue}
+                    settlingTime={analysis.settlingTime}
+                    maxTime={simTime}
+                    isStepLike={analysis.compiled.isStepLike}
+                    showRef={showRef}
+                    showControl={showControl}
+                    showError={showError}
+                    baselineStepData={baselineStepData}
+                    robustnessEnvelope={robustnessEnvelope}
+                    hardwareStepData={hardwareStepData}
+                    large
+                  />
+                </div>
+              </div>
+            )}
+
+            {viewMode !== 'step' && (
+              <div className="border border-[#E0E0E0] rounded-[6px] p-3 bg-white flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#F0F0F0]">
+                  <span className="text-[11.5px] font-semibold text-[#242424]">
+                    Bode Plot —{' '}
+                    <span className="font-mono-code text-[10.5px] font-normal text-[#616161]">
+                      {bodeSubtitle}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void downloadSvgElementAsPng({
+                        containerOrSvg: bodeWrapRef.current,
+                        filename: `${fileStem}_bode_plot.png`,
+                        title: `${projectFilename} — Bode Magnitude & Phase`,
+                        subtitle: bodeSubtitle,
+                      });
+                    }}
+                    className="h-[24px] px-2 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[#242424] text-[10.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                    <span>Download PNG</span>
+                  </button>
+                </div>
+                <div ref={bodeWrapRef}>
+                  <BodePlotChart
+                    bodeData={analysis.bodeData}
+                    phaseMarginDeg={analysis.phaseMarginDeg}
+                    gainCrossoverFreq={analysis.gainCrossoverFreq}
+                    large
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
