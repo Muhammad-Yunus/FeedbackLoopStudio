@@ -1398,7 +1398,16 @@ export function analyzeDiagramGraph(
 
   // 1. Identify Primary Source and Summing Points
   const sumBlocks = blocks.filter((b) => b.kind === 'summing_point');
-  const sumBlock = sumBlocks[0];
+  const sumBlock =
+    sumBlocks.find(
+      (sb) =>
+        (inWires.get(sb.id) ?? []).some((w) => SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? '')) &&
+        (inWires.get(sb.id) ?? []).some((w) => w.toPort === 'minus')
+    ) ??
+    sumBlocks.find((sb) =>
+      (inWires.get(sb.id) ?? []).some((w) => SOURCE_KINDS.has(blockMap.get(w.fromBlockId)?.kind ?? ''))
+    ) ??
+    sumBlocks[0];
 
   // Primary source is preferably connected directly to the first summing point
   const primarySourceFromSum = sumBlock
@@ -1412,6 +1421,23 @@ export function analyzeDiagramGraph(
     blocks.find((b) => SOURCE_KINDS.has(b.kind));
 
   // 2. Trace primary forward path (for metadata & single-loop symbolic fast-path)
+  const sinkNodes = blocks.filter((b) => SINK_KINDS.has(b.kind));
+  const canReachSink = new Set<string>();
+  if (sinkNodes.length > 0) {
+    const revQueue = sinkNodes.map((s) => s.id);
+    sinkNodes.forEach((s) => canReachSink.add(s.id));
+    while (revQueue.length > 0) {
+      const curId = revQueue.shift()!;
+      if (sumBlock && curId === sumBlock.id) continue;
+      for (const w of inWires.get(curId) ?? []) {
+        if (!canReachSink.has(w.fromBlockId)) {
+          canReachSink.add(w.fromBlockId);
+          revQueue.push(w.fromBlockId);
+        }
+      }
+    }
+  }
+
   const forwardBlocks: DiagramBlock[] = [];
   const visitedFwd = new Set<string>();
   let cursor: DiagramBlock | undefined = sumBlock ?? sourceBlock;
@@ -1423,16 +1449,23 @@ export function analyzeDiagramGraph(
     const edges = outWires.get(cursor.id) ?? [];
     if (edges.length === 0) break;
 
+    const sinkEdge = edges.find((e) => {
+      const target = blockMap.get(e.toBlockId);
+      return target && SINK_KINDS.has(target.kind);
+    });
+
     const nextEdge = edges.find((e) => {
       const target = blockMap.get(e.toBlockId);
-      return target && !visitedFwd.has(target.id) && target.kind !== 'sensor' && !SINK_KINDS.has(target.kind);
+      if (!target || visitedFwd.has(target.id) || target.kind === 'sensor' || SINK_KINDS.has(target.kind)) {
+        return false;
+      }
+      if (canReachSink.size > 0 && !canReachSink.has(target.id)) {
+        return false;
+      }
+      return true;
     });
 
     if (!nextEdge) {
-      const sinkEdge = edges.find((e) => {
-        const target = blockMap.get(e.toBlockId);
-        return target && SINK_KINDS.has(target.kind);
-      });
       if (sinkEdge) {
         const sinkBlk = blockMap.get(sinkEdge.toBlockId);
         if (sinkBlk) forwardBlocks.push(sinkBlk);

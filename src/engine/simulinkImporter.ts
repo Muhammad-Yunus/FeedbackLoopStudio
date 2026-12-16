@@ -172,6 +172,7 @@ function decodeXmlEntities(str: string): string {
 function parseXmlTree(xml: string): XmlNode | null {
   const cleaned = xml
     .replace(/<\?[\s\S]*?\?>/g, '')
+    .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, body: string) =>
       body.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -260,11 +261,15 @@ function extractNodeParams(node: XmlNode): Record<string, string> {
   return params;
 }
 
-function parseEndpointSpec(raw: string): { sid?: string; block?: string; port: number } {
+function parseEndpointSpec(raw: string): { sid?: string; block?: string; port: number; portKind?: string } {
   const trimmed = raw.trim();
-  const hashMatch = /^([^#]+)#(?:out|in):(\d+)/i.exec(trimmed);
+  const hashMatch = /^([^#]+)#([a-zA-Z]+):(\d+)/i.exec(trimmed);
   if (hashMatch) {
-    return { sid: hashMatch[1].trim(), port: Number(hashMatch[2]) || 1 };
+    return {
+      sid: hashMatch[1].trim(),
+      portKind: hashMatch[2].toLowerCase(),
+      port: Number(hashMatch[3]) || 1,
+    };
   }
   return { sid: trimmed || undefined, port: 1 };
 }
@@ -301,33 +306,60 @@ function parsePositionRect(raw: string | undefined): [number, number, number, nu
 function parseXmlBranch(node: XmlNode): ParsedSimBranch {
   const p = extractNodeParams(node);
   const dstSpec = p.Dst ? parseEndpointSpec(p.Dst) : { port: Number(p.DstPort || 1) };
+  const dstBlock = p.DstBlock ? p.DstBlock.replace(/\s+/g, ' ').trim() : undefined;
   return {
     points: parsePointsMatrix(p.Points),
     dstSid: dstSpec.sid,
-    dstBlock: p.DstBlock,
-    dstInPort: p.DstBlock ? Number(p.DstPort || 1) : dstSpec.port,
+    dstBlock,
+    dstInPort: dstBlock ? Number(p.DstPort || 1) : dstSpec.port,
     branches: findChildren(node, 'Branch').map(parseXmlBranch),
   };
 }
 
+function extractXmlBlockDefaults(root: XmlNode | null): Map<string, Record<string, string>> {
+  const map = new Map<string, Record<string, string>>();
+  if (!root) return map;
+  for (const bpd of findAllDescendants(root, 'BlockParameterDefaults')) {
+    for (const blk of findChildren(bpd, 'Block')) {
+      const bt = blk.attrs.BlockType;
+      if (!bt) continue;
+      const prev = map.get(bt) ?? {};
+      map.set(bt, { ...prev, ...extractNodeParams(blk) });
+    }
+  }
+  return map;
+}
+
 function parseXmlSystem(
   sysNode: XmlNode,
-  externalSystemsByRef?: Map<string, XmlNode>
+  externalSystemsByRef?: Map<string, XmlNode>,
+  blockDefaults?: Map<string, Record<string, string>>
 ): ParsedSimSystem {
   const blocks: ParsedSimBlock[] = [];
   const lines: ParsedSimLine[] = [];
 
   for (const bNode of findChildren(sysNode, 'Block')) {
-    const params = extractNodeParams(bNode);
+    const rawParams = extractNodeParams(bNode);
+    const blockType = bNode.attrs.BlockType || rawParams.BlockType || 'Unknown';
+    const defParams = blockDefaults?.get(blockType) ?? {};
+    const params: Record<string, string> = { ...defParams, ...rawParams };
+
     const sid = bNode.attrs.SID || params.SID || bNode.attrs.Name || `blk_${blocks.length + 1}`;
     const name = (bNode.attrs.Name || params.Name || `Block_${sid}`).replace(/\s+/g, ' ').trim();
-    const blockType = bNode.attrs.BlockType || params.BlockType || 'Unknown';
 
-    let maskType = params.MaskType;
+    let maskType = params.MaskType || params.SourceType || '';
+    if (!maskType && params.SourceBlock) {
+      const seg = params.SourceBlock.split('/').pop()?.trim();
+      if (seg) maskType = seg;
+    }
+
     const maskNode = findChildren(bNode, 'Mask')[0];
     if (maskNode) {
       const maskParams = extractNodeParams(maskNode);
+      const childTypeTag = findChildren(maskNode, 'Type')[0]?.text?.trim();
       if (maskParams.Type) maskType = maskParams.Type;
+      else if (childTypeTag) maskType = childTypeTag;
+
       const maskVarNames = findChildren(maskNode, 'MaskParameter')
         .map((mp) => ({
           name: mp.attrs.Name || extractNodeParams(mp).Name,
@@ -335,21 +367,41 @@ function parseXmlSystem(
         }))
         .filter((mv) => mv.name);
       for (const mv of maskVarNames) {
-        if (mv.name && mv.val !== '' && params[mv.name] === undefined) {
+        if (mv.name && mv.val !== '' && rawParams[mv.name] === undefined) {
           params[mv.name] = mv.val;
         }
       }
       if (!maskType && maskNode.attrs.Type) maskType = maskNode.attrs.Type;
     }
 
-    // Also parse modern Simulink R2019b+ MaskVariables / MaskValueString fallback
+    // Parse R2019b–R2025b+ <Object PropName="MaskObject" ClassName="Simulink.Mask"> serialization
+    for (const objNode of findAllDescendants(bNode, 'Object')) {
+      const cls = objNode.attrs.ClassName || '';
+      if (/Simulink\.Mask$/i.test(cls) || objNode.attrs.PropName === 'MaskObject') {
+        const mp = extractNodeParams(objNode);
+        if (mp.Type && !maskType) maskType = mp.Type;
+        for (const paramObj of findAllDescendants(objNode, 'Object')) {
+          if (/MaskParameter/i.test(paramObj.attrs.ClassName || '')) {
+            const pObj = extractNodeParams(paramObj);
+            if (pObj.Name && pObj.Value !== undefined && pObj.Value !== '' && rawParams[pObj.Name] === undefined) {
+              params[pObj.Name] = pObj.Value;
+            }
+          }
+        }
+      }
+    }
+
+    // Parse modern Simulink MaskVariables / MaskValueString fallback (supporting @1 / &2 indexing)
     if (params.MaskVariables && params.MaskValueString && !params.P && !params.Gain) {
       const varSpecs = params.MaskVariables.split(';').filter(Boolean);
       const valParts = params.MaskValueString.split('|');
       varSpecs.forEach((vs, idx) => {
-        const cleanKey = vs.split('=')[0]?.trim();
-        if (cleanKey && valParts[idx] !== undefined && params[cleanKey] === undefined) {
-          params[cleanKey] = valParts[idx].trim();
+        const [lhs, rhs] = vs.split('=');
+        const cleanKey = lhs?.trim();
+        const slotMatch = /[@&](\d+)/.exec(rhs || '');
+        const slotIdx = slotMatch ? Number(slotMatch[1]) - 1 : idx;
+        if (cleanKey && valParts[slotIdx] !== undefined && rawParams[cleanKey] === undefined) {
+          params[cleanKey] = valParts[slotIdx].trim();
         }
       });
     }
@@ -357,15 +409,16 @@ function parseXmlSystem(
     let subSystem: ParsedSimSystem | undefined;
     const inlineSys = findChildren(bNode, 'System')[0];
     if (inlineSys && (inlineSys.children.length > 0 || !inlineSys.attrs.Ref)) {
-      subSystem = parseXmlSystem(inlineSys, externalSystemsByRef);
+      subSystem = parseXmlSystem(inlineSys, externalSystemsByRef, blockDefaults);
     } else if (blockType === 'SubSystem' && externalSystemsByRef) {
-      const refName =
+      const refRaw =
         inlineSys?.attrs.Ref ||
         findChildren(bNode, 'P').find((p) => p.attrs.Name === 'System')?.attrs.Ref ||
         `system_${sid}`;
-      const extSys = externalSystemsByRef.get(refName);
+      const refKey = refRaw.replace(/\.xml$/i, '').toLowerCase();
+      const extSys = externalSystemsByRef.get(refKey);
       if (extSys) {
-        subSystem = parseXmlSystem(extSys, externalSystemsByRef);
+        subSystem = parseXmlSystem(extSys, externalSystemsByRef, blockDefaults);
       }
     }
 
@@ -373,7 +426,7 @@ function parseXmlSystem(
       sid,
       name,
       blockType,
-      maskType,
+      maskType: maskType || undefined,
       position: parsePositionRect(params.Position),
       params,
       subSystem,
@@ -384,14 +437,16 @@ function parseXmlSystem(
     const p = extractNodeParams(lNode);
     const srcSpec = p.Src ? parseEndpointSpec(p.Src) : { port: Number(p.SrcPort || 1) };
     const dstSpec = p.Dst ? parseEndpointSpec(p.Dst) : { port: Number(p.DstPort || 1) };
+    const srcBlock = p.SrcBlock ? p.SrcBlock.replace(/\s+/g, ' ').trim() : undefined;
+    const dstBlock = p.DstBlock ? p.DstBlock.replace(/\s+/g, ' ').trim() : undefined;
     lines.push({
       name: p.Name,
       srcSid: srcSpec.sid,
-      srcBlock: p.SrcBlock,
-      srcOutPort: p.SrcBlock ? Number(p.SrcPort || 1) : srcSpec.port,
+      srcBlock,
+      srcOutPort: srcBlock ? Number(p.SrcPort || 1) : srcSpec.port,
       dstSid: dstSpec.sid,
-      dstBlock: p.DstBlock,
-      dstInPort: p.DstBlock ? Number(p.DstPort || 1) : dstSpec.port,
+      dstBlock,
+      dstInPort: dstBlock ? Number(p.DstPort || 1) : dstSpec.port,
       points: parsePointsMatrix(p.Points),
       branches: findChildren(lNode, 'Branch').map(parseXmlBranch),
     });
@@ -463,7 +518,8 @@ function parseMdlDocument(text: string): MdlNode {
       let out = '';
       while (pos < len) {
         if (joined[pos] === '\\' && pos + 1 < len) {
-          out += joined[pos + 1];
+          const esc = joined[pos + 1];
+          out += esc === 'n' ? '\n' : esc === 't' ? ' ' : esc;
           pos += 2;
         } else if (joined[pos] === '"') {
           pos++;
@@ -525,15 +581,55 @@ function parseMdlDocument(text: string): MdlNode {
 }
 
 function mdlBranchToParsed(node: MdlNode): ParsedSimBranch {
+  const dstBlock = node.props.DstBlock
+    ? node.props.DstBlock.replace(/\s+/g, ' ').trim()
+    : undefined;
   return {
     points: parsePointsMatrix(node.props.Points),
-    dstBlock: node.props.DstBlock,
+    dstBlock,
     dstInPort: Number(node.props.DstPort || 1),
     branches: node.children.filter((c) => c.type === 'Branch').map(mdlBranchToParsed),
   };
 }
 
-function mdlSystemToParsed(sysNode: MdlNode): ParsedSimSystem {
+function extractMdlBlockDefaults(modelNode: MdlNode): Map<string, Record<string, string>> {
+  const map = new Map<string, Record<string, string>>();
+  const bpd = modelNode.children.find((c) => c.type === 'BlockParameterDefaults');
+  if (!bpd) return map;
+  for (const blk of bpd.children) {
+    if (blk.type === 'Block' && blk.props.BlockType) {
+      map.set(blk.props.BlockType, { ...blk.props });
+    }
+  }
+  return map;
+}
+
+function collectMdlMaskParams(node: MdlNode, out: Record<string, string>, maskOut: { type: string }) {
+  for (const child of node.children) {
+    if (child.type === 'InstanceData') {
+      Object.assign(out, child.props);
+    } else if (child.type === 'Object') {
+      const cls = child.props.ClassName || '';
+      if (/Simulink\.Mask$/i.test(cls) || child.props.PropName === 'MaskObject') {
+        if (child.props.Type && !maskOut.type) maskOut.type = child.props.Type;
+        collectMdlMaskParams(child, out, maskOut);
+      } else if (/MaskParameter/i.test(cls)) {
+        if (child.props.Name && child.props.Value !== undefined && child.props.Value !== '') {
+          out[child.props.Name] = child.props.Value;
+        }
+      } else {
+        collectMdlMaskParams(child, out, maskOut);
+      }
+    } else if (child.type === 'Array') {
+      collectMdlMaskParams(child, out, maskOut);
+    }
+  }
+}
+
+function mdlSystemToParsed(
+  sysNode: MdlNode,
+  blockDefaults?: Map<string, Record<string, string>>
+): ParsedSimSystem {
   const blocks: ParsedSimBlock[] = [];
   const lines: ParsedSimLine[] = [];
 
@@ -541,33 +637,50 @@ function mdlSystemToParsed(sysNode: MdlNode): ParsedSimSystem {
     if (child.type === 'Block') {
       const name = (child.props.Name || `Block_${blocks.length + 1}`).replace(/\s+/g, ' ').trim();
       const sid = child.props.SID || name;
-      const params: Record<string, string> = { ...child.props };
-      if (params.MaskVariables && params.MaskValueString) {
+      const blockType = child.props.BlockType || 'Unknown';
+      const defParams = blockDefaults?.get(blockType) ?? {};
+      const nestedParams: Record<string, string> = {};
+      const maskHolder = { type: child.props.MaskType || child.props.SourceType || '' };
+      collectMdlMaskParams(child, nestedParams, maskHolder);
+
+      const params: Record<string, string> = { ...defParams, ...nestedParams, ...child.props };
+
+      if (params.MaskVariables && params.MaskValueString && !params.P && !params.Gain) {
         const keys = params.MaskVariables.split(';').filter(Boolean);
         const vals = params.MaskValueString.split('|');
         keys.forEach((k, idx) => {
-          const cleanKey = k.split('=')[0]?.trim();
-          if (cleanKey && vals[idx] !== undefined && params[cleanKey] === undefined) {
-            params[cleanKey] = vals[idx].trim();
+          const [lhs, rhs] = k.split('=');
+          const cleanKey = lhs?.trim();
+          const slotMatch = /[@&](\d+)/.exec(rhs || '');
+          const slotIdx = slotMatch ? Number(slotMatch[1]) - 1 : idx;
+          if (cleanKey && vals[slotIdx] !== undefined && child.props[cleanKey] === undefined) {
+            params[cleanKey] = vals[slotIdx].trim();
           }
         });
       }
+
+      let maskType = maskHolder.type;
+      if (!maskType && child.props.SourceBlock) {
+        const seg = child.props.SourceBlock.split('/').pop()?.trim();
+        if (seg) maskType = seg;
+      }
+
       const subNode = child.children.find((c) => c.type === 'System');
       blocks.push({
         sid,
         name,
-        blockType: child.props.BlockType || 'Unknown',
-        maskType: child.props.MaskType,
-        position: parsePositionRect(child.props.Position),
+        blockType,
+        maskType: maskType || undefined,
+        position: parsePositionRect(params.Position),
         params,
-        subSystem: subNode ? mdlSystemToParsed(subNode) : undefined,
+        subSystem: subNode ? mdlSystemToParsed(subNode, blockDefaults) : undefined,
       });
     } else if (child.type === 'Line') {
       lines.push({
         name: child.props.Name,
-        srcBlock: child.props.SrcBlock,
+        srcBlock: child.props.SrcBlock ? child.props.SrcBlock.replace(/\s+/g, ' ').trim() : undefined,
         srcOutPort: Number(child.props.SrcPort || 1),
-        dstBlock: child.props.DstBlock,
+        dstBlock: child.props.DstBlock ? child.props.DstBlock.replace(/\s+/g, ' ').trim() : undefined,
         dstInPort: Number(child.props.DstPort || 1),
         points: parsePointsMatrix(child.props.Points),
         branches: child.children.filter((c) => c.type === 'Branch').map(mdlBranchToParsed),
@@ -584,6 +697,13 @@ function mdlSystemToParsed(sysNode: MdlNode): ParsedSimSystem {
 
 export type MatlabValue = number | number[] | number[][];
 
+function isMatlabTransposeQuote(str: string, idx: number, inString: boolean): boolean {
+  if (inString) return false;
+  if (idx === 0) return false;
+  const prev = str[idx - 1];
+  return /[a-zA-Z0-9_.)\]]/.test(prev) || prev === '.';
+}
+
 export function parseMatlabScriptAssignments(
   scriptText: string
 ): { name: string; rawExpr: string }[] {
@@ -592,13 +712,17 @@ export function parseMatlabScriptAssignments(
   const normalized = withoutBlockComments.replace(/\.\.\.[ \t]*\r?\n/g, ' ');
   const out: { name: string; rawExpr: string }[] = [];
 
-  // Strip trailing % comments line-by-line while preserving newlines, then split statements at bracketDepth === 0
+  // Strip trailing % comments line-by-line while distinguishing ' transpose from 'text'
   const cleanedLines = normalized.split(/\r?\n/).map((rawLine) => {
     let line = '';
     let inSingle = false;
     for (let i = 0; i < rawLine.length; i++) {
       const ch = rawLine[i];
-      if (ch === "'") inSingle = !inSingle;
+      if (ch === "'") {
+        if (!isMatlabTransposeQuote(rawLine, i, inSingle)) {
+          inSingle = !inSingle;
+        }
+      }
       if (!inSingle && ch === '%') break;
       line += ch;
     }
@@ -613,7 +737,9 @@ export function parseMatlabScriptAssignments(
 
   for (let i = 0; i < joined.length; i++) {
     const ch = joined[i];
-    if (ch === "'") inQuotes = !inQuotes;
+    if (ch === "'" && !isMatlabTransposeQuote(joined, i, inQuotes)) {
+      inQuotes = !inQuotes;
+    }
     if (!inQuotes) {
       if (ch === '[' || ch === '(' || ch === '{') depth++;
       else if (ch === ']' || ch === ')' || ch === '}') depth = Math.max(0, depth - 1);
@@ -662,6 +788,8 @@ const RESERVED_MATLAB_SYMS = new Set([
   'eye',
   'zeros',
   'ones',
+  'conv',
+  'poly',
   'tf',
 ]);
 
@@ -926,7 +1054,23 @@ export function evaluateMatlabExpression(
           case 'zeros': {
             const rN = Math.max(1, Math.min(6, Math.round(a0 ?? 1)));
             const cN = Math.max(1, Math.min(6, Math.round(a1 ?? rN)));
+            if (rN === 1) return Array.from({ length: cN }, () => 0);
             return Array.from({ length: rN }, () => Array.from({ length: cN }, () => 0));
+          }
+          case 'ones': {
+            const rN = Math.max(1, Math.min(6, Math.round(a0 ?? 1)));
+            const cN = Math.max(1, Math.min(6, Math.round(a1 ?? rN)));
+            if (rN === 1) return Array.from({ length: cN }, () => 1);
+            return Array.from({ length: rN }, () => Array.from({ length: cN }, () => 1));
+          }
+          case 'conv': {
+            const pA = asPolyVector(args[0] ?? null);
+            const pB = asPolyVector(args[1] ?? null);
+            return pA && pB ? polyMul(pA, pB) : null;
+          }
+          case 'poly': {
+            const roots = asPolyVector(args[0] ?? null);
+            return roots ? rootsToMonicPoly(roots) : null;
           }
           default:
             return null;
@@ -971,6 +1115,14 @@ function asPolyVector(v: MatlabValue | null): number[] | undefined {
   if (typeof v === 'number' && Number.isFinite(v)) return [v];
   if (Array.isArray(v) && v.length > 0 && !Array.isArray(v[0])) {
     const nums = (v as number[]).filter(Number.isFinite);
+    return nums.length > 0 ? nums : undefined;
+  }
+  if (Array.isArray(v) && v.length === 1 && Array.isArray(v[0])) {
+    const nums = (v[0] as number[]).filter(Number.isFinite);
+    return nums.length > 0 ? nums : undefined;
+  }
+  if (Array.isArray(v) && v.length > 1 && Array.isArray(v[0]) && (v[0] as number[]).length === 1) {
+    const nums = (v as number[][]).map((r) => r[0]).filter(Number.isFinite);
     return nums.length > 0 ? nums : undefined;
   }
   return undefined;
@@ -1181,7 +1333,8 @@ export async function parseSimulinkPackage(
         }
       }
 
-      const rootSystem = sysNode ? mdlSystemToParsed(sysNode) : null;
+      const mDefaults = extractMdlBlockDefaults(modelNode);
+      const rootSystem = sysNode ? mdlSystemToParsed(sysNode, mDefaults) : null;
       return {
         ok: Boolean(rootSystem && rootSystem.blocks.length > 0),
         error: !rootSystem || rootSystem.blocks.length === 0 ? 'No blocks found in .mdl System.' : undefined,
@@ -1218,6 +1371,7 @@ export async function parseSimulinkPackage(
   let bdXmlText = '';
   let rootSysXmlText = '';
   const externalSystems = new Map<string, XmlNode>();
+  const xmlDefaults = new Map<string, Record<string, string>>();
   let solverRaw = 'ode45';
   let stopTimeRaw = '5.0';
   let simulinkVersion = 'Simulink XML';
@@ -1256,28 +1410,36 @@ export async function parseSimulinkPackage(
         rootSysXmlText = await rootSysEntry.async('string');
       }
 
-      // Load modular R2019b+ subsystem XMLs
+      // Load modular R2019b+ subsystem XMLs (case-insensitive key)
       for (const name of entryNames) {
         const m = /^simulink\/systems\/(system_[^/]+)\.xml$/i.exec(name);
-        if (m && m[1] !== 'system_root') {
+        if (m && m[1].toLowerCase() !== 'system_root') {
           const txt = await zip.files[name].async('string');
           const sysXml = parseXmlTree(txt);
           if (sysXml) {
             const sysTag = sysXml.tag === 'System' ? sysXml : findFirstDescendant(sysXml, 'System');
-            if (sysTag) externalSystems.set(m[1], sysTag);
+            if (sysTag) externalSystems.set(m[1].toLowerCase(), sysTag);
           }
         }
       }
 
-      // ConfigSet0 or ConfigSet XML
-      const cfgEntries = entryNames.filter((n) => /^simulink\/configset\d*\.xml$/i.test(n));
+      // ConfigSet0 or ConfigSet XML (including nested ConfigSet paths; prefer explicit ode* over 'auto')
+      const pickSolver = (current: string, candidate: string) => {
+        const c = candidate.trim();
+        if (!c) return current;
+        const isGeneric = /^(auto|variablestepauto|fixedstepauto)$/i.test(c);
+        const curIsExplicit = !/^(auto|variablestepauto|fixedstepauto)$/i.test(current);
+        if (isGeneric && curIsExplicit) return current;
+        return c;
+      };
+      const cfgEntries = entryNames.filter((n) => /^simulink\/.*configset\d*\.xml$/i.test(n));
       for (const cfgPath of cfgEntries) {
         const cfgText = await zip.files[cfgPath].async('string');
         const cfgTree = parseXmlTree(cfgText);
         if (cfgTree) {
           for (const pNode of findAllDescendants(cfgTree, 'P')) {
             if (pNode.attrs.Name === 'Solver' || pNode.attrs.Name === 'SolverName') {
-              solverRaw = pNode.text.trim() || solverRaw;
+              solverRaw = pickSolver(solverRaw, pNode.text);
             }
             if (pNode.attrs.Name === 'StopTime') {
               stopTimeRaw = pNode.text.trim() || stopTimeRaw;
@@ -1286,7 +1448,7 @@ export async function parseSimulinkPackage(
         }
       }
 
-      // Embedded ModelWorkspace XML
+      // Embedded ModelWorkspace XML (supports both MATLABCode and Object ClassName="Simulink.WorkspaceVar")
       const mwsEntries = entryNames.filter((n) => /modelworkspace|workspace/i.test(n) && n.endsWith('.xml'));
       for (const mwsPath of mwsEntries) {
         const mwsText = await zip.files[mwsPath].async('string');
@@ -1298,6 +1460,27 @@ export async function parseSimulinkPackage(
                 embeddedVars.push({ ...a, source: 'model_workspace' });
               }
             }
+          }
+          for (const objNode of findAllDescendants(mwsTree, 'Object')) {
+            if (/WorkspaceVar|Simulink\.Parameter/i.test(objNode.attrs.ClassName || '')) {
+              const op = extractNodeParams(objNode);
+              if (op.Name && op.Value !== undefined && op.Value !== '') {
+                embeddedVars.push({ name: op.Name, rawExpr: op.Value, source: 'model_workspace' });
+              }
+            }
+          }
+        }
+      }
+
+      // Extract bddefaults.xml if present
+      const bddEntry = zip.file('simulink/bddefaults.xml');
+      if (bddEntry) {
+        const bddText = await bddEntry.async('string');
+        const bddTree = parseXmlTree(bddText);
+        if (bddTree) {
+          for (const [bt, defMap] of extractXmlBlockDefaults(bddTree).entries()) {
+            const existing = xmlDefaults.get(bt) ?? {};
+            xmlDefaults.set(bt, { ...existing, ...defMap });
           }
         }
       }
@@ -1323,6 +1506,10 @@ export async function parseSimulinkPackage(
 
   const bdTree = bdXmlText ? parseXmlTree(bdXmlText) : null;
   if (bdTree) {
+    for (const [bt, defMap] of extractXmlBlockDefaults(bdTree).entries()) {
+      const existing = xmlDefaults.get(bt) ?? {};
+      xmlDefaults.set(bt, { ...existing, ...defMap });
+    }
     const modelEl = bdTree.tag === 'Model' ? bdTree : findFirstDescendant(bdTree, 'Model');
     if (modelEl) {
       if (modelEl.attrs.Name) modelName = modelEl.attrs.Name;
@@ -1335,7 +1522,7 @@ export async function parseSimulinkPackage(
         }
       }
     }
-    // Check inline ConfigurationSet in blockdiagram.xml
+    // Check inline ConfigurationSet & WorkspaceVar in blockdiagram.xml
     for (const pNode of findAllDescendants(bdTree, 'P')) {
       if (pNode.attrs.Name === 'Solver' || pNode.attrs.Name === 'SolverName') {
         if (pNode.text.trim()) solverRaw = pNode.text.trim();
@@ -1346,6 +1533,14 @@ export async function parseSimulinkPackage(
       if (pNode.attrs.Name === 'MATLABCode' && pNode.text.trim()) {
         for (const a of parseMatlabScriptAssignments(pNode.text)) {
           embeddedVars.push({ ...a, source: 'model_workspace' });
+        }
+      }
+    }
+    for (const objNode of findAllDescendants(bdTree, 'Object')) {
+      if (/WorkspaceVar|Simulink\.Parameter/i.test(objNode.attrs.ClassName || '')) {
+        const op = extractNodeParams(objNode);
+        if (op.Name && op.Value !== undefined && op.Value !== '') {
+          embeddedVars.push({ name: op.Name, rawExpr: op.Value, source: 'model_workspace' });
         }
       }
     }
@@ -1369,7 +1564,7 @@ export async function parseSimulinkPackage(
     }
   }
 
-  const rootSystem = rootSysNode ? parseXmlSystem(rootSysNode, externalSystems) : null;
+  const rootSystem = rootSysNode ? parseXmlSystem(rootSysNode, externalSystems, xmlDefaults) : null;
   if (!rootSystem || rootSystem.blocks.length === 0) {
     return {
       ok: false,
@@ -1415,6 +1610,41 @@ function flattenSubsystems(root: ParsedSimSystem): {
   let flattenedCount = 0;
   const flattenedAudits: SimulinkBlockAuditItem[] = [];
 
+  const expandBranchesToSimpleLines = (
+    rawLines: ParsedSimLine[],
+    resolveFn: (sid: string | undefined, name: string | undefined) => string | undefined
+  ): ParsedSimLine[] => {
+    const flat: ParsedSimLine[] = [];
+    for (const ln of rawLines) {
+      const srcSid = resolveFn(ln.srcSid, ln.srcBlock);
+      if (ln.dstSid || ln.dstBlock) {
+        flat.push({
+          name: ln.name,
+          srcSid,
+          srcOutPort: ln.srcOutPort,
+          dstSid: resolveFn(ln.dstSid, ln.dstBlock),
+          dstInPort: ln.dstInPort,
+          branches: [],
+        });
+      }
+      const walk = (br: ParsedSimBranch) => {
+        if (br.dstSid || br.dstBlock) {
+          flat.push({
+            name: ln.name,
+            srcSid,
+            srcOutPort: ln.srcOutPort,
+            dstSid: resolveFn(br.dstSid, br.dstBlock),
+            dstInPort: br.dstInPort,
+            branches: [],
+          });
+        }
+        br.branches.forEach(walk);
+      };
+      ln.branches.forEach(walk);
+    }
+    return flat;
+  };
+
   const expand = (
     sys: ParsedSimSystem,
     prefix: string,
@@ -1427,7 +1657,7 @@ function flattenSubsystems(root: ParsedSimSystem): {
     outportsByPortNum: Map<number, string>;
   } => {
     const outBlocks: ParsedSimBlock[] = [];
-    const outLines: ParsedSimLine[] = [];
+    let outLines: ParsedSimLine[] = [];
     const subInMaps = new Map<string, { inMap: Map<number, string>; outMap: Map<number, string> }>();
     const sidByName = new Map<string, string>();
     const localInports = new Map<number, string>();
@@ -1439,12 +1669,14 @@ function flattenSubsystems(root: ParsedSimSystem): {
 
     for (const blk of sys.blocks) {
       const scopedSid = prefix ? `${prefix}::${blk.sid}` : blk.sid;
+      const maskL = (blk.maskType || '').toLowerCase();
       const isCompositeSub =
         blk.blockType === 'SubSystem' &&
         blk.subSystem &&
-        !blk.maskType?.toLowerCase().includes('pid') &&
-        !blk.maskType?.toLowerCase().includes('noise') &&
-        !blk.maskType?.toLowerCase().includes('chirp');
+        !maskL.includes('pid') &&
+        !maskL.includes('noise') &&
+        !maskL.includes('chirp') &&
+        !maskL.includes('ramp');
 
       if (isCompositeSub && blk.subSystem) {
         flattenedCount++;
@@ -1472,7 +1704,6 @@ function flattenSubsystems(root: ParsedSimSystem): {
         continue;
       }
 
-      // Skip SubSystem boundary Inport/Outport at non-root scope while tracking pass-through targets
       if (prefix && (blk.blockType === 'Inport' || blk.blockType === 'Outport')) {
         const portNum = Number(blk.params.Port || 1);
         if (blk.blockType === 'Inport') localInports.set(portNum, scopedSid);
@@ -1504,78 +1735,49 @@ function flattenSubsystems(root: ParsedSimSystem): {
       return undefined;
     };
 
-    const rewireBranch = (br: ParsedSimBranch): ParsedSimBranch => ({
-      ...br,
-      dstSid: resolveEndpoint(br.dstSid, br.dstBlock),
-      branches: br.branches.map(rewireBranch),
-    });
+    outLines.push(...expandBranchesToSimpleLines(sys.lines, resolveEndpoint));
 
-    for (const ln of sys.lines) {
-      outLines.push({
-        ...ln,
-        srcSid: resolveEndpoint(ln.srcSid, ln.srcBlock),
-        dstSid: resolveEndpoint(ln.dstSid, ln.dstBlock),
-        branches: ln.branches.map(rewireBranch),
-      });
-    }
-
-    // Bypass Inport / Outport glue nodes inside flattened subsystems
+    // Bypass Inport / Outport glue nodes inside flattened subsystems (including branched feeds)
     if (subInMaps.size > 0) {
-      const bypassBridge = (portBlocks: ParsedSimBlock[], isIn: boolean) => {
-        for (const pBlk of portBlocks) {
-          // Incoming wires into boundary Outport or SubSystem Inport
-          const incoming = outLines.filter((l) => l.dstSid === pBlk.sid);
-          const outgoing = outLines.filter((l) => l.srcSid === pBlk.sid);
-          if (incoming.length > 0 && outgoing.length > 0) {
-            for (const inc of incoming) {
-              for (const out of outgoing) {
-                outLines.push({
-                  name: inc.name || out.name,
-                  srcSid: inc.srcSid,
-                  srcOutPort: inc.srcOutPort,
-                  dstSid: out.dstSid,
-                  dstInPort: out.dstInPort,
-                  branches: out.branches,
-                });
-              }
-            }
-          }
-          void isIn;
-        }
-      };
-
-      const innerInports = outBlocks.filter((b) => b.sid.includes('::') && b.blockType === 'Inport');
-      const innerOutports = outBlocks.filter((b) => b.sid.includes('::') && b.blockType === 'Outport');
-
-      // Connect wires ending at SubSystem::Inport or starting at SubSystem::Outport
       for (const [subSid, maps] of subInMaps.entries()) {
         for (const ln of outLines) {
-          const remapDst = (dst: string | undefined, port: number) =>
-            dst === subSid ? (maps.inMap.get(port) ?? dst) : dst;
-          ln.dstSid = remapDst(ln.dstSid, ln.dstInPort);
-          const fixBr = (b: ParsedSimBranch) => {
-            b.dstSid = remapDst(b.dstSid, b.dstInPort);
-            b.branches.forEach(fixBr);
-          };
-          ln.branches.forEach(fixBr);
+          if (ln.dstSid === subSid) {
+            ln.dstSid = maps.inMap.get(ln.dstInPort) ?? ln.dstSid;
+          }
           if (ln.srcSid === subSid) {
             ln.srcSid = maps.outMap.get(ln.srcOutPort) ?? ln.srcSid;
           }
         }
       }
 
-      bypassBridge(innerInports, true);
-      bypassBridge(innerOutports, false);
+      const childBridgeIds = new Set<string>();
+      for (const maps of subInMaps.values()) {
+        for (const id of maps.inMap.values()) childBridgeIds.add(id);
+        for (const id of maps.outMap.values()) childBridgeIds.add(id);
+      }
 
-      // Remove glued boundary Inport/Outport nodes & dangling edges pointing at them
-      const bridgeIds = new Set([...innerInports, ...innerOutports].map((b) => b.sid));
-      const cleanBlocks = outBlocks.filter((b) => !bridgeIds.has(b.sid));
-      const cleanLines = outLines.filter(
-        (l) => (!l.srcSid || !bridgeIds.has(l.srcSid)) && (!l.dstSid || !bridgeIds.has(l.dstSid))
-      );
+      for (const pSid of childBridgeIds) {
+        const incoming = outLines.filter((l) => l.dstSid === pSid);
+        const outgoing = outLines.filter((l) => l.srcSid === pSid);
+        outLines = outLines.filter((l) => l.srcSid !== pSid && l.dstSid !== pSid);
+        for (const inc of incoming) {
+          for (const out of outgoing) {
+            outLines.push({
+              name: inc.name || out.name,
+              srcSid: inc.srcSid,
+              srcOutPort: inc.srcOutPort,
+              dstSid: out.dstSid,
+              dstInPort: out.dstInPort,
+              branches: [],
+            });
+          }
+        }
+      }
+
+      const cleanBlocks = outBlocks.filter((b) => !childBridgeIds.has(b.sid));
       return {
         blocks: cleanBlocks,
-        lines: cleanLines,
+        lines: outLines,
         inportsByPortNum: localInports,
         outportsByPortNum: localOutports,
       };
@@ -1590,9 +1792,120 @@ function flattenSubsystems(root: ParsedSimSystem): {
   };
 
   const expanded = expand(root, '', 0, 0);
+
+  // Resolve virtual Goto / From wireless signal tags + Terminator + passthrough bus shims
+  let blocks = expanded.blocks;
+  let lines = expanded.lines;
+
+  const gotoBlocks = blocks.filter((b) => b.blockType === 'Goto');
+  const fromBlocks = blocks.filter((b) => b.blockType === 'From');
+  if (gotoBlocks.length > 0 && fromBlocks.length > 0) {
+    const gotoByTag = new Map<string, ParsedSimBlock[]>();
+    for (const gb of gotoBlocks) {
+      const tag = gb.params.GotoTag || gb.name;
+      const arr = gotoByTag.get(tag) ?? [];
+      arr.push(gb);
+      gotoByTag.set(tag, arr);
+    }
+    const virtualTagIds = new Set<string>([...gotoBlocks, ...fromBlocks].map((b) => b.sid));
+    for (const fb of fromBlocks) {
+      const tag = fb.params.GotoTag || fb.name;
+      const matches = gotoByTag.get(tag) ?? [];
+      const outgoing = lines.filter((l) => l.srcSid === fb.sid);
+      for (const gb of matches) {
+        const incoming = lines.filter((l) => l.dstSid === gb.sid);
+        for (const inc of incoming) {
+          for (const out of outgoing) {
+            lines.push({
+              name: tag,
+              srcSid: inc.srcSid,
+              srcOutPort: inc.srcOutPort,
+              dstSid: out.dstSid,
+              dstInPort: out.dstInPort,
+              branches: [],
+            });
+          }
+        }
+      }
+      flattenedAudits.push({
+        simSid: fb.sid,
+        simName: fb.name,
+        simBlockType: 'From/Goto',
+        mappedKind: null,
+        mappedBlockId: null,
+        status: 'flattened',
+        rawPosition: fb.position,
+        rawParams: fb.params,
+        resolvedParams: {},
+        note: `Wireless Goto/From tag "${tag}" bridged directly as signal wire.`,
+      });
+    }
+    blocks = blocks.filter((b) => !virtualTagIds.has(b.sid));
+    lines = lines.filter(
+      (l) => (!l.srcSid || !virtualTagIds.has(l.srcSid)) && (!l.dstSid || !virtualTagIds.has(l.dstSid))
+    );
+  }
+
+  // Strip Terminator blocks & bypass DataTypeConversion/SignalSpecification/RateTransition/Mux->Scope shims cleanly
+  const terminatorIds = new Set(blocks.filter((b) => b.blockType === 'Terminator').map((b) => b.sid));
+  if (terminatorIds.size > 0) {
+    for (const tb of blocks.filter((b) => terminatorIds.has(b.sid))) {
+      flattenedAudits.push({
+        simSid: tb.sid,
+        simName: tb.name,
+        simBlockType: 'Terminator',
+        mappedKind: null,
+        mappedBlockId: null,
+        status: 'flattened',
+        rawPosition: tb.position,
+        rawParams: tb.params,
+        resolvedParams: {},
+        note: 'Terminator sink safely omitted (no open-loop effect).',
+      });
+    }
+    blocks = blocks.filter((b) => !terminatorIds.has(b.sid));
+    lines = lines.filter((l) => !l.dstSid || !terminatorIds.has(l.dstSid));
+  }
+
+  const shimTypes = new Set(['SignalConversion', 'DataTypeConversion', 'SignalSpecification', 'RateTransition']);
+  const shimBlocks = blocks.filter((b) => shimTypes.has(b.blockType));
+  if (shimBlocks.length > 0) {
+    const shimIds = new Set(shimBlocks.map((b) => b.sid));
+    for (const sb of shimBlocks) {
+      const inc = lines.filter((l) => l.dstSid === sb.sid);
+      const out = lines.filter((l) => l.srcSid === sb.sid);
+      lines = lines.filter((l) => l.srcSid !== sb.sid && l.dstSid !== sb.sid);
+      for (const iLine of inc) {
+        for (const oLine of out) {
+          lines.push({
+            name: iLine.name || oLine.name,
+            srcSid: iLine.srcSid,
+            srcOutPort: iLine.srcOutPort,
+            dstSid: oLine.dstSid,
+            dstInPort: oLine.dstInPort,
+            branches: [],
+          });
+        }
+      }
+      flattenedAudits.push({
+        simSid: sb.sid,
+        simName: sb.name,
+        simBlockType: sb.blockType,
+        mappedKind: null,
+        mappedBlockId: null,
+        status: 'flattened',
+        rawPosition: sb.position,
+        rawParams: sb.params,
+        resolvedParams: {},
+        note: `${sb.blockType} signal shim bypassed transparently.`,
+      });
+    }
+    blocks = blocks.filter((b) => !shimIds.has(b.sid));
+  }
+
   return {
-    blocks: expanded.blocks,
-    lines: expanded.lines,
+    blocks,
+    lines,
     flattenedCount,
     flattenedAudits,
   };
@@ -1798,8 +2111,8 @@ export function compileSimulinkImport(
     let params: BlockParams = {};
     let note = '';
 
-    // 4a. Masked Simulink library controllers first
-    if (maskLower.includes('pid 1dof') || maskLower === 'pid controller' || bt === 'PID') {
+    // 4a. Masked / Reference Simulink library controllers first
+    if (maskLower.includes('pid 1dof') || maskLower === 'pid controller' || maskLower.includes('discrete pid controller') || bt === 'PID') {
       const ctrlVariant = (p.Controller || 'PID').toUpperCase();
       const form = (p.Form || 'Parallel').toLowerCase();
       const kpRaw = asScalar(trackAndEval(p.P, label)) ?? 4.5;
@@ -1817,6 +2130,10 @@ export function compileSimulinkImport(
         kind = 'gain';
         params = { gain: kp };
         note = 'Simulink P-only PID block mapped to Gain.';
+      } else if (ctrlVariant === 'I') {
+        kind = 'integrator';
+        params = { gain: kiRaw, initialCondition: asScalar(trackAndEval(p.InitialConditionForIntegrator, label)) ?? 0 };
+        note = `Simulink I-only controller mapped to Integrator (Ki=${kiRaw}).`;
       } else if (ctrlVariant === 'PI') {
         kind = 'pi_controller';
         params = { kp, ki };
@@ -1855,6 +2172,30 @@ export function compileSimulinkImport(
         filterN,
       };
       note = `2-DOF PID mapped with setpoint weights b=${b}, c=${c}.`;
+    } else if (maskLower.includes('ramp') && bt !== 'Ramp') {
+      const rampSlope = asScalar(trackAndEval(p.slope ?? p.Slope, label)) ?? 0.5;
+      const stepTime = Math.max(0, asScalar(trackAndEval(p.start ?? p.Start, label)) ?? 0);
+      kind = 'ramp_input';
+      params = { rampSlope, stepTime };
+      note = `Library Ramp slope=${rampSlope}/s starting at t=${stepTime}s.`;
+    } else if ((maskLower.includes('white noise') || maskLower.includes('band-limited')) && bt !== 'BandLimitedWhiteNoise') {
+      kind = 'noise';
+      const cov = asScalar(trackAndEval(p.Cov ?? p.Variance, label));
+      params = {
+        stepAmplitude: 0,
+        noiseStd: cov ? Math.sqrt(Math.max(0.001, cov)) : 0.12,
+        noiseSeed: asScalar(trackAndEval(p.seed ?? p.Seed, label)) ?? 17,
+      };
+      status = 'approximated';
+      note = 'Library Band-Limited White Noise mapped to noise waveform.';
+    } else if (maskLower.includes('chirp') && bt !== 'Chirp') {
+      kind = 'chirp_signal';
+      const amp = asScalar(trackAndEval(p.Amplitude, label)) ?? 1.0;
+      const f0 = asScalar(trackAndEval(p.f1, label)) ?? 0.3;
+      const f1 = asScalar(trackAndEval(p.f2, label)) ?? 4.0;
+      params = { stepAmplitude: amp, frequency: f0, freqEnd: f1 };
+      status = 'approximated';
+      note = `Library Chirp mapped (${f0}..${f1} Hz).`;
     } else {
       switch (bt) {
         case 'Step':
@@ -1950,29 +2291,36 @@ export function compileSimulinkImport(
         }
 
         case 'Sum': {
-          const rawInputs = (p.Inputs || '+-').replace(/\|/g, '');
+          // Simulink omitted Inputs defaults to "++" (or integer N -> N pluses)
+          const rawDef = (p.Inputs ?? '++').replace(/\|/g, '').trim();
+          const rawInputs = /^\d+$/.test(rawDef)
+            ? '+'.repeat(Math.max(2, Number(rawDef)))
+            : rawDef || '++';
           sidToSumInputSigns.set(sb.sid, rawInputs);
           const s0 = rawInputs[0] === '-' ? '-' : '+';
           const s1 = rawInputs[1] === '-' ? '-' : '+';
-          const signs: '+-' | '++' | '--' =
-            s0 === '+' && s1 === '-'
-              ? '+-'
-              : s0 === '-' && s1 === '-'
-                ? '--'
-                : '++';
+          let signs: '+-' | '++' | '--' = '++';
+          if ((s0 === '+' && s1 === '-') || (s0 === '-' && s1 === '+')) {
+            signs = '+-';
+          } else if (s0 === '-' && s1 === '-') {
+            signs = '--';
+          }
           kind = 'summing_point';
           params = { signs };
           if (rawInputs.length > 2) {
             status = 'approximated';
-            note = `Simulink Sum "${p.Inputs}" has ${rawInputs.length} inputs; 2 primary ports mapped directly and extra positive/negative branches summed.`;
+            note = `Simulink Sum "${p.Inputs}" has ${rawInputs.length} inputs; signed ports routed by sign string.`;
             dataAudit.push({
               category: 'signal_bus',
               severity: 'warning',
               title: `${sb.name}: Multi-Input Sum (${p.Inputs})`,
               detail: `More than 2 summing ports detected; additional incoming wires sum directly into the junction node.`,
             });
+          } else if (s0 === '-' && s1 === '+') {
+            status = 'approximated';
+            note = `Sum "${p.Inputs}" (-+) mapped to (+-) with port 1/2 wired to (-)/(+) for exact sign parity.`;
           } else {
-            note = `Sum signs "${p.Inputs || '+-'}" mapped to (${signs}).`;
+            note = `Sum signs "${p.Inputs ?? '++ (default)'}" mapped to (${signs}).`;
           }
           break;
         }
@@ -2169,6 +2517,26 @@ export function compileSimulinkImport(
           break;
         }
 
+        case 'UnitDelay': {
+          const sampleTime = Math.max(0.001, recordTs(p.SampleTime) ?? 0.02);
+          kind = 'transport_delay';
+          params = { tau: sampleTime };
+          status = 'approximated';
+          note = `UnitDelay z^-1 approximated as pure sample delay τ = Ts (${sampleTime}s).`;
+          break;
+        }
+
+        case 'DiscreteIntegrator': {
+          const gainval = asScalar(trackAndEval(p.gainval, label)) ?? 1.0;
+          const ic = asScalar(trackAndEval(p.InitialCondition, label)) ?? 0;
+          recordTs(p.SampleTime);
+          kind = 'integrator';
+          params = { gain: gainval, initialCondition: ic };
+          status = 'approximated';
+          note = `DiscreteIntegrator mapped to continuous integrator (K=${gainval}, IC=${ic}).`;
+          break;
+        }
+
         case 'Bias': {
           kind = 'bias_block';
           params = { dcOffset: asScalar(trackAndEval(p.Bias, label)) ?? 0.2 };
@@ -2284,10 +2652,10 @@ export function compileSimulinkImport(
 
     let toPort: 'in' | 'minus' = 'in';
     if (toBlk?.kind === 'summing_point') {
-      const signStr = sidToSumInputSigns.get(dstSid || '') || '+-';
+      const signStr = sidToSumInputSigns.get(dstSid || '') || '++';
       const portSign = signStr[Math.max(0, dstPortNum - 1)] || '+';
       if (toBlk.params.signs === '+-') {
-        toPort = portSign === '-' || dstPortNum >= 2 ? 'minus' : 'in';
+        toPort = portSign === '-' ? 'minus' : 'in';
       } else {
         toPort = dstPortNum >= 2 ? 'minus' : 'in';
       }
