@@ -85,6 +85,16 @@ const TF_RENDER_KINDS = new Set([
   'derivative',
 ]);
 
+function parseFiniteInput(raw: string, min?: number, max?: number): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '-' || trimmed === '.' || trimmed === '-.') return null;
+  let val = Number(trimmed);
+  if (!Number.isFinite(val)) return null;
+  if (min !== undefined) val = Math.max(min, val);
+  if (max !== undefined) val = Math.min(max, val);
+  return val;
+}
+
 export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   blocks,
   wires,
@@ -388,13 +398,15 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       type="number"
                       step="0.1"
                       value={disturbance.amplitude}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = parseFiniteInput(e.target.value);
+                        if (v === null) return;
                         onChangeDisturbance({
                           ...disturbance,
                           enabled: true,
-                          amplitude: Number(e.target.value) || 0,
-                        })
-                      }
+                          amplitude: v,
+                        });
+                      }}
                       className="w-full h-[24px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                     />
                   </div>
@@ -406,13 +418,15 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       min="0"
                       max={simTime}
                       value={disturbance.time}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = parseFiniteInput(e.target.value, 0, simTime);
+                        if (v === null) return;
                         onChangeDisturbance({
                           ...disturbance,
                           enabled: true,
-                          time: Math.max(0, Number(e.target.value) || 0),
-                        })
-                      }
+                          time: v,
+                        });
+                      }}
                       className="w-full h-[24px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                     />
                   </div>
@@ -1188,12 +1202,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.1"
                     value={selectedBlock.params.kp ?? 4.5}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        kp: Math.max(0, Number(e.target.value) || 0),
-                      })
-                    }
+                        kp: v,
+                      });
+                    }}
                     className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
                   />
                 </div>
@@ -1204,12 +1220,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       type="number"
                       step="0.1"
                       value={selectedBlock.params.ki ?? 2.1}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = parseFiniteInput(e.target.value, 0);
+                        if (v === null) return;
                         onUpdateBlockParams(selectedBlock.id, {
                           ...selectedBlock.params,
-                          ki: Math.max(0, Number(e.target.value) || 0),
-                        })
-                      }
+                          ki: v,
+                        });
+                      }}
                       className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
                     />
                   </div>
@@ -1221,12 +1239,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       type="number"
                       step="0.05"
                       value={selectedBlock.params.kd ?? 0.8}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = parseFiniteInput(e.target.value, 0);
+                        if (v === null) return;
                         onUpdateBlockParams(selectedBlock.id, {
                           ...selectedBlock.params,
-                          kd: Math.max(0, Number(e.target.value) || 0),
-                        })
-                      }
+                          kd: v,
+                        });
+                      }}
                       className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
                     />
                   </div>
@@ -1240,12 +1260,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.005"
                     min="0.005"
                     value={selectedBlock.params.sampleTime ?? 0.02}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.005);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        sampleTime: Math.max(0.005, Number(e.target.value) || 0.02),
-                      })
-                    }
+                        sampleTime: v,
+                      });
+                    }}
                     className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
                   />
                 </div>
@@ -1260,12 +1282,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       min="0"
                       max="1"
                       value={selectedBlock.params.setpointWeightB ?? 0.75}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = parseFiniteInput(e.target.value, 0, 1);
+                        if (v === null) return;
                         onUpdateBlockParams(selectedBlock.id, {
                           ...selectedBlock.params,
-                          setpointWeightB: Number(e.target.value) || 0.75,
-                        })
-                      }
+                          setpointWeightB: v,
+                        });
+                      }}
                       className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
                     />
                   </div>
@@ -1277,12 +1301,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       min="0"
                       max="1"
                       value={selectedBlock.params.setpointWeightC ?? 0.4}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = parseFiniteInput(e.target.value, 0, 1);
+                        if (v === null) return;
                         onUpdateBlockParams(selectedBlock.id, {
                           ...selectedBlock.params,
-                          setpointWeightC: Number(e.target.value) || 0.4,
-                        })
-                      }
+                          setpointWeightC: v,
+                        });
+                      }}
                       className="w-full h-[26px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
                     />
                   </div>
@@ -1363,12 +1389,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step={step}
                     value={selectedBlock.params[field] ?? 0.5}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.001);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.001, Number(e.target.value) || 0.01),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1392,12 +1420,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.2"
                     value={selectedBlock.params[field] ?? 1}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.05);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.05, Number(e.target.value) || 0.1),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1421,12 +1451,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.1"
                     value={selectedBlock.params[field] ?? 0.5}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.05);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.05, Number(e.target.value) || 0.1),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1450,12 +1482,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.2"
                     value={selectedBlock.params[field] ?? 1}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, field === 'gain' ? undefined : 0.01);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1506,7 +1540,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="1"
                     value={selectedBlock.params.lqrQ ?? 12}
                     onChange={(e) => {
-                      const q = Math.max(0.5, Number(e.target.value) || 1);
+                      const q = parseFiniteInput(e.target.value, 0.5);
+                      if (q === null) return;
                       const r = selectedBlock.params.lqrR ?? 1;
                       const gains = solveLqrServoGains(plantTf.num, plantTf.den, q, r);
                       onUpdateBlockParams(selectedBlock.id, {
@@ -1527,7 +1562,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.2"
                     value={selectedBlock.params.lqrR ?? 1}
                     onChange={(e) => {
-                      const r = Math.max(0.05, Number(e.target.value) || 1);
+                      const r = parseFiniteInput(e.target.value, 0.05);
+                      if (r === null) return;
                       const q = selectedBlock.params.lqrQ ?? 12;
                       const gains = solveLqrServoGains(plantTf.num, plantTf.den, q, r);
                       onUpdateBlockParams(selectedBlock.id, {
@@ -1554,12 +1590,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.1"
                   value={selectedBlock.params.gain ?? 1}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      gain: Number(e.target.value) || 1,
-                    })
-                  }
+                      gain: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1569,12 +1607,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.05"
                   value={selectedBlock.params.tau ?? 0.4}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value, 0.01);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      tau: Math.max(0.01, Number(e.target.value) || 0.1),
-                    })
-                  }
+                      tau: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1589,12 +1629,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.1"
                   value={selectedBlock.params.gain ?? 1}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      gain: Number(e.target.value) || 1,
-                    })
-                  }
+                      gain: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1604,12 +1646,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.2"
                   value={selectedBlock.params.wn ?? 2.5}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value, 0.1);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      wn: Math.max(0.1, Number(e.target.value) || 1),
-                    })
-                  }
+                      wn: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1619,12 +1663,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.05"
                   value={selectedBlock.params.zeta ?? 0.45}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value, 0);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      zeta: Math.max(0, Number(e.target.value) || 0),
-                    })
-                  }
+                      zeta: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1647,12 +1693,16 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.05"
                     value={selectedBlock.params[field] ?? 0.5}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const minBound =
+                        field === 'tau' ? 0.01 : field === 'delayTau' ? 0 : undefined;
+                      const v = parseFiniteInput(e.target.value, minBound);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1675,12 +1725,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.05"
                     value={selectedBlock.params[field] ?? 0.5}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.01);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1703,12 +1755,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.1"
                     value={selectedBlock.params[field] ?? 1}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.02);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.02, Number(e.target.value) || 0.2),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1732,12 +1786,15 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.05"
                     value={selectedBlock.params[field] ?? 1}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const minBound = field === 'tau' ? 0.01 : 0;
+                      const v = parseFiniteInput(e.target.value, minBound);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        [field]: Math.max(0.01, Number(e.target.value) || 0.1),
-                      })
-                    }
+                        [field]: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -1754,12 +1811,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 min="0"
                 max="2"
                 value={selectedBlock.params.tau ?? 0.06}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0, 2);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    tau: Math.max(0, Math.min(2, Number(e.target.value) || 0)),
-                  })
-                }
+                    tau: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1774,12 +1833,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="1"
                 value={selectedBlock.params.cutoffFreq ?? 15}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0.2);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    cutoffFreq: Math.max(0.2, Number(e.target.value) || 5),
-                  })
-                }
+                    cutoffFreq: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1793,12 +1854,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="1"
                   value={selectedBlock.params.notchFreq ?? 12}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value, 0.5);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      notchFreq: Math.max(0.5, Number(e.target.value) || 5),
-                    })
-                  }
+                      notchFreq: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1808,12 +1871,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.5"
                   value={selectedBlock.params.qualityFactor ?? 4}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value, 0.2);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      qualityFactor: Math.max(0.2, Number(e.target.value) || 1),
-                    })
-                  }
+                      qualityFactor: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1833,12 +1898,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.5"
                   value={selectedBlock.params.satMin ?? -6}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      satMin: Number(e.target.value) || 0,
-                    })
-                  }
+                      satMin: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1848,12 +1915,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.5"
                   value={selectedBlock.params.satMax ?? 6}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      satMax: Number(e.target.value) || 0,
-                    })
-                  }
+                      satMax: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -1867,12 +1936,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="1"
                 value={selectedBlock.params.slewRate ?? 12}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0.5);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    slewRate: Math.max(0.5, Number(e.target.value) || 5),
-                  })
-                }
+                    slewRate: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1894,12 +1965,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="0.02"
                 value={selectedBlock.params.deadband ?? 0.15}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    deadband: Math.max(0, Number(e.target.value) || 0),
-                  })
-                }
+                    deadband: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1912,12 +1985,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="0.01"
                 value={selectedBlock.params.quantStep ?? 0.05}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0.001);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    quantStep: Math.max(0.001, Number(e.target.value) || 0.05),
-                  })
-                }
+                    quantStep: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1930,12 +2005,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="0.01"
                 value={selectedBlock.params.sampleTime ?? 0.04}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0.005);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    sampleTime: Math.max(0.005, Number(e.target.value) || 0.04),
-                  })
-                }
+                    sampleTime: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1956,12 +2033,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="0.1"
                 value={selectedBlock.params.gain ?? 1.0}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    gain: Number(e.target.value) || 0,
-                  })
-                }
+                    gain: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1976,12 +2055,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 type="number"
                 step="0.1"
                 value={selectedBlock.params.dcOffset ?? 1.0}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    dcOffset: Number(e.target.value) || 0,
-                  })
-                }
+                    dcOffset: v,
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -1995,12 +2076,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="0.1"
                   value={selectedBlock.params.kd ?? 0.5}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      kd: Number(e.target.value) || 0,
-                    })
-                  }
+                      kd: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -2010,12 +2093,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   type="number"
                   step="5"
                   value={selectedBlock.params.filterN ?? 50}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const v = parseFiniteInput(e.target.value, 5);
+                    if (v === null) return;
                     onUpdateBlockParams(selectedBlock.id, {
                       ...selectedBlock.params,
-                      filterN: Math.max(5, Number(e.target.value) || 20),
-                    })
-                  }
+                      filterN: v,
+                    });
+                  }}
                   className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                 />
               </div>
@@ -2058,12 +2143,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.1"
                     value={selectedBlock.params.stepAmplitude ?? 1.0}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        stepAmplitude: Number(e.target.value) || 1.0,
-                      })
-                    }
+                        stepAmplitude: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2074,12 +2161,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.1"
                     value={selectedBlock.params.rampSlope ?? 0.5}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        rampSlope: Number(e.target.value) || 0.5,
-                      })
-                    }
+                        rampSlope: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2094,12 +2183,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     type="number"
                     step="0.1"
                     value={selectedBlock.params.frequency ?? 1.0}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.05);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        frequency: Math.max(0.05, Number(e.target.value) || 0.5),
-                      })
-                    }
+                        frequency: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2113,12 +2204,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.1"
                     min="0"
                     value={selectedBlock.params.stepTime ?? 0}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        stepTime: Math.max(0, Number(e.target.value) || 0),
-                      })
-                    }
+                        stepTime: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2132,12 +2225,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.1"
                     min="0.05"
                     value={selectedBlock.params.pulseWidth ?? 0.6}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.05);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        pulseWidth: Math.max(0.05, Number(e.target.value) || 0.5),
-                      })
-                    }
+                        pulseWidth: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2152,12 +2247,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     min="5"
                     max="95"
                     value={Math.round(selectedBlock.params.dutyCycle ?? 50)}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 5, 95);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        dutyCycle: Math.max(5, Math.min(95, Number(e.target.value) || 50)),
-                      })
-                    }
+                        dutyCycle: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2171,12 +2268,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.5"
                     min="0.2"
                     value={selectedBlock.params.freqEnd ?? 4.0}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0.2);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        freqEnd: Math.max(0.2, Number(e.target.value) || 4.0),
-                      })
-                    }
+                        freqEnd: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2190,12 +2289,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.02"
                     min="0"
                     value={selectedBlock.params.noiseStd ?? 0.12}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value, 0);
+                      if (v === null) return;
                       onUpdateBlockParams(selectedBlock.id, {
                         ...selectedBlock.params,
-                        noiseStd: Math.max(0, Number(e.target.value) || 0),
-                      })
-                    }
+                        noiseStd: v,
+                      });
+                    }}
                     className="w-full h-[25px] px-1.5 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11px]"
                   />
                 </div>
@@ -2215,12 +2316,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 min="0"
                 max="16"
                 value={selectedBlock.params.hilChannel ?? 1}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const v = parseFiniteInput(e.target.value, 0, 16);
+                  if (v === null) return;
                   onUpdateBlockParams(selectedBlock.id, {
                     ...selectedBlock.params,
-                    hilChannel: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                  })
-                }
+                    hilChannel: Math.round(v),
+                  });
+                }}
                 className="w-full h-[26px] px-2 border border-[#D1D1D1] rounded-[4px] font-mono-code text-[11.5px]"
               />
             </div>
@@ -2238,13 +2341,15 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                     step="0.5"
                     value={val}
                     onChange={(e) => {
+                      const v = parseFiniteInput(e.target.value);
+                      if (v === null) return;
                       const nextA = [...(selectedBlock.params.ssA ?? [0, 1, -4, -2])] as [
                         number,
                         number,
                         number,
                         number,
                       ];
-                      nextA[idx] = Number(e.target.value) || 0;
+                      nextA[idx] = v;
                       onUpdateBlockParams(selectedBlock.id, { ...selectedBlock.params, ssA: nextA });
                     }}
                     className="h-[24px] px-1 border border-[#D1D1D1] rounded font-mono-code text-[11px]"
@@ -2262,8 +2367,10 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                         step="0.5"
                         value={val}
                         onChange={(e) => {
+                          const v = parseFiniteInput(e.target.value);
+                          if (v === null) return;
                           const nextB = [...(selectedBlock.params.ssB ?? [0, 1])] as [number, number];
-                          nextB[idx] = Number(e.target.value) || 0;
+                          nextB[idx] = v;
                           onUpdateBlockParams(selectedBlock.id, { ...selectedBlock.params, ssB: nextB });
                         }}
                         className="h-[24px] px-1 border border-[#D1D1D1] rounded font-mono-code text-[11px]"
@@ -2281,8 +2388,10 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                         step="0.5"
                         value={val}
                         onChange={(e) => {
+                          const v = parseFiniteInput(e.target.value);
+                          if (v === null) return;
                           const nextC = [...(selectedBlock.params.ssC ?? [1, 0])] as [number, number];
-                          nextC[idx] = Number(e.target.value) || 0;
+                          nextC[idx] = v;
                           onUpdateBlockParams(selectedBlock.id, { ...selectedBlock.params, ssC: nextC });
                         }}
                         className="h-[24px] px-1 border border-[#D1D1D1] rounded font-mono-code text-[11px]"

@@ -189,7 +189,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                     filename: `${fileStem}_step_response.png`,
                     title: `${projectFilename} — ${analysis.compiled.isStepLike ? 'Step Response' : 'Time Response'}`,
                     subtitle: stepSubtitle,
-                  });
+                  }).catch(() => false);
                 }}
                 title="Download Step Response chart as PNG"
                 className="w-[22px] h-[22px] rounded-[4px] border border-[#E0E0E0] bg-white hover:bg-[#F3F3F3] text-[#616161] hover:text-[#242424] flex items-center justify-center cursor-pointer transition-colors"
@@ -260,7 +260,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                     filename: `${fileStem}_bode_plot.png`,
                     title: `${projectFilename} — Bode Magnitude & Phase`,
                     subtitle: bodeSubtitle,
-                  });
+                  }).catch(() => false);
                 }}
                 title="Download Bode Plot chart as PNG"
                 className="w-[22px] h-[22px] rounded-[4px] border border-[#E0E0E0] bg-white hover:bg-[#F3F3F3] text-[#616161] hover:text-[#242424] flex items-center justify-center cursor-pointer transition-colors"

@@ -132,6 +132,166 @@ function cloneWires(wires: DiagramWire[]): DiagramWire[] {
   return wires.map((w) => ({ ...w }));
 }
 
+const VALID_SOLVERS = new Set<SolverMethod>(['RK45', 'RK4', 'Tustin', 'Euler']);
+const CATALOG_MAP = new Map<BlockKind, BlockCatalogItem>(
+  BLOCK_CATALOG.map((item) => [item.kind, item])
+);
+
+function sanitizeImportedProject(raw: unknown): {
+  ok: true;
+  blocks: DiagramBlock[];
+  wires: DiagramWire[];
+  skippedBlocks: number;
+  skippedWires: number;
+  solver?: SolverMethod;
+  simTime?: number;
+  projectFilename?: string;
+} | {
+  ok: false;
+  reason: string;
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'Root JSON must be an object.' };
+  }
+  const parsed = raw as Record<string, unknown>;
+  if (!Array.isArray(parsed.blocks) || !Array.isArray(parsed.wires)) {
+    return { ok: false, reason: 'Missing blocks[] or wires[] arrays.' };
+  }
+
+  const sanitizedBlocks: DiagramBlock[] = [];
+  const seenIds = new Set<string>();
+  let skippedBlocks = 0;
+
+  for (const item of parsed.blocks) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skippedBlocks++;
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const kind = obj.kind as BlockKind;
+    const cat = CATALOG_MAP.get(kind);
+    if (!rawId || seenIds.has(rawId) || !cat) {
+      skippedBlocks++;
+      continue;
+    }
+    seenIds.add(rawId);
+    const isCircle = kind === 'summing_point';
+    const x = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : 160;
+    const y = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 160;
+    const width =
+      typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width >= 24
+        ? obj.width
+        : isCircle
+          ? 36
+          : 132;
+    const height =
+      typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height >= 24
+        ? obj.height
+        : isCircle
+          ? 36
+          : 64;
+    const title =
+      typeof obj.title === 'string' && obj.title.trim().length > 0
+        ? obj.title.trim().slice(0, 48)
+        : cat.defaultTitle;
+
+    sanitizedBlocks.push({
+      id: rawId,
+      kind,
+      title,
+      x,
+      y,
+      width,
+      height,
+      hasInPort: !SOURCE_KINDS.has(kind),
+      hasOutPort: !SINK_KINDS.has(kind),
+      hasMinusPort: isCircle,
+      params: sanitizeBlockParams(
+        kind,
+        obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+          ? (obj.params as Record<string, unknown>)
+          : undefined,
+        cat.defaultParams
+      ),
+    });
+  }
+
+  if (parsed.blocks.length > 0 && sanitizedBlocks.length === 0) {
+    return { ok: false, reason: 'No recognized control blocks found in file.' };
+  }
+
+  const blockMap = new Map(sanitizedBlocks.map((b) => [b.id, b]));
+  const sanitizedWires: DiagramWire[] = [];
+  const seenWireIds = new Set<string>();
+  let skippedWires = 0;
+
+  for (let idx = 0; idx < parsed.wires.length; idx++) {
+    const item = parsed.wires[idx];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skippedWires++;
+      continue;
+    }
+    const w = item as Record<string, unknown>;
+    const fromBlockId = typeof w.fromBlockId === 'string' ? w.fromBlockId.trim() : '';
+    const toBlockId = typeof w.toBlockId === 'string' ? w.toBlockId.trim() : '';
+    const fromB = blockMap.get(fromBlockId);
+    const toB = blockMap.get(toBlockId);
+    if (!fromB || !toB || fromBlockId === toBlockId || !fromB.hasOutPort || !toB.hasInPort) {
+      skippedWires++;
+      continue;
+    }
+    let wireId = typeof w.id === 'string' && w.id.trim() ? w.id.trim() : `w-${idx + 1}`;
+    if (seenWireIds.has(wireId)) {
+      wireId = `${wireId}-${idx + 1}`;
+    }
+    seenWireIds.add(wireId);
+    const toPort = toB.kind === 'summing_point' && w.toPort === 'minus' ? 'minus' : 'in';
+    const bp =
+      w.branchPoint &&
+      typeof w.branchPoint === 'object' &&
+      !Array.isArray(w.branchPoint) &&
+      typeof (w.branchPoint as Record<string, unknown>).x === 'number' &&
+      typeof (w.branchPoint as Record<string, unknown>).y === 'number' &&
+      Number.isFinite((w.branchPoint as Record<string, unknown>).x) &&
+      Number.isFinite((w.branchPoint as Record<string, unknown>).y)
+        ? {
+            x: (w.branchPoint as { x: number; y: number }).x,
+            y: (w.branchPoint as { x: number; y: number }).y,
+          }
+        : undefined;
+
+    sanitizedWires.push({
+      id: wireId,
+      fromBlockId,
+      fromPort: 'out',
+      toBlockId,
+      toPort,
+      label: typeof w.label === 'string' ? w.label.slice(0, 24) : undefined,
+      branchPoint: bp,
+    });
+  }
+
+  return {
+    ok: true,
+    blocks: sanitizedBlocks,
+    wires: sanitizedWires,
+    skippedBlocks,
+    skippedWires,
+    solver: VALID_SOLVERS.has(parsed.solver as SolverMethod)
+      ? (parsed.solver as SolverMethod)
+      : undefined,
+    simTime:
+      typeof parsed.simTime === 'number' && Number.isFinite(parsed.simTime)
+        ? Math.max(1, Math.min(20, parsed.simTime))
+        : undefined,
+    projectFilename:
+      typeof parsed.projectFilename === 'string' && parsed.projectFilename.trim()
+        ? parsed.projectFilename.trim().slice(0, 64)
+        : undefined,
+  };
+}
+
 function nowTimestamp(): string {
   const d = new Date();
   const hh = d.getHours().toString().padStart(2, '0');
@@ -298,6 +458,7 @@ export default function App() {
   const [aiActiveToolStatus, setAiActiveToolStatus] = useState<string | null>(null);
   const aiApiHistoryRef = useRef<GeminiContent[]>([]);
   const diagramMutationEpochRef = useRef<number>(0);
+  const nextIdSeqRef = useRef<number>(1);
   const sendHilRef = useRef<
     ((runEnable: boolean, resetIntegrator?: boolean, overrideGains?: { kp: number; ki: number; kd: number }) => Promise<void>) | null
   >(null);
@@ -488,9 +649,11 @@ export default function App() {
         b.kind === 'pwm_dac_out' ||
         b.kind === 'integrator_antiwindup'
     );
+    const rawLo = satBlk?.params.satMin ?? -12.0;
+    const rawHi = satBlk?.params.satMax ?? 12.0;
     return {
-      hilUMin: satBlk?.params.satMin ?? -12.0,
-      hilUMax: satBlk?.params.satMax ?? 12.0,
+      hilUMin: Math.min(rawLo, rawHi),
+      hilUMax: Math.max(rawLo, rawHi),
     };
   }, [blocks]);
 
@@ -646,25 +809,34 @@ export default function App() {
       }
       try {
         const text = await file.text();
-        const parsed = JSON.parse(text) as Partial<CsdProjectFile>;
-        if (!Array.isArray(parsed.blocks) || !Array.isArray(parsed.wires)) {
-          appendLog('WARN', `Invalid .csd project structure in ${file.name}.`);
+        const parsed = JSON.parse(text) as unknown;
+        const checked = sanitizeImportedProject(parsed);
+        if (!checked.ok) {
+          appendLog('WARN', `Invalid .csd project structure in ${file.name}: ${checked.reason}`);
           return;
         }
         pushSnapshot();
-        setBlocks(cloneBlocks(parsed.blocks));
-        setWires(cloneWires(parsed.wires));
-        setProjectFilename(parsed.projectFilename || file.name);
-        if (parsed.solver) setSolver(parsed.solver);
-        if (typeof parsed.simTime === 'number' && Number.isFinite(parsed.simTime)) {
-          setSimTime(Math.max(1, Math.min(20, parsed.simTime)));
-        }
+        setIsSimulating(false);
+        setPlaybackErrorVal(null);
+        setAiCustomSummary(null);
+        setBlocks(checked.blocks);
+        setWires(checked.wires);
+        setProjectFilename(checked.projectFilename || file.name);
+        if (checked.solver) setSolver(checked.solver);
+        if (checked.simTime !== undefined) setSimTime(checked.simTime);
         setSelectedBlockId(null);
         setBaselineAnalysis(null);
         setHilPackets([]);
         setHardwareTrace([]);
         hwTraceT0Ref.current = null;
-        appendLog('INFO', `Loaded project ${parsed.projectFilename || file.name} (${parsed.blocks.length} blocks).`);
+        const skippedNote =
+          checked.skippedBlocks > 0 || checked.skippedWires > 0
+            ? ` (sanitized: skipped ${checked.skippedBlocks} invalid blocks, ${checked.skippedWires} dangling wires)`
+            : '';
+        appendLog(
+          checked.skippedBlocks > 0 || checked.skippedWires > 0 ? 'WARN' : 'INFO',
+          `Loaded project ${checked.projectFilename || file.name} (${checked.blocks.length} blocks)${skippedNote}.`
+        );
       } catch {
         appendLog('WARN', `Failed to parse project JSON from ${file.name}.`);
       }
@@ -676,6 +848,8 @@ export default function App() {
     (result: SimulinkImportResult) => {
       if (!result.ok || result.blocks.length === 0) return;
       pushSnapshot();
+      setIsSimulating(false);
+      setPlaybackErrorVal(null);
       setAiCustomSummary(null);
       setBlocks(cloneBlocks(result.blocks));
       setWires(cloneWires(result.wires));
@@ -781,22 +955,35 @@ export default function App() {
         let finalReplyText = '';
 
         for (let step = 0; step < 6; step++) {
-          const resp = await fetch('/api/ai-chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: sessionContents,
-              diagramState: serializeDiagramStateForAi(
-                workingFilename,
-                workingBlocks,
-                workingWires,
-                workingSolver,
-                workingSimTime,
-                workingDisturbance,
-                workingAnalysis
-              ),
-            }),
-          });
+          const controller = new AbortController();
+          const timeoutId = window.setTimeout(() => controller.abort(), 65_000);
+          let resp: Response;
+          try {
+            resp = await fetch('/api/ai-chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify({
+                contents: sessionContents,
+                diagramState: serializeDiagramStateForAi(
+                  workingFilename,
+                  workingBlocks,
+                  workingWires,
+                  workingSolver,
+                  workingSimTime,
+                  workingDisturbance,
+                  workingAnalysis
+                ),
+              }),
+            });
+          } catch (fetchErr) {
+            if (fetchErr instanceof Error && fetchErr.name === 'AbortError') {
+              throw new Error('AI Assistant request timed out. Please retry.');
+            }
+            throw fetchErr;
+          } finally {
+            window.clearTimeout(timeoutId);
+          }
 
           const data = await resp.json();
           if (!resp.ok) {
@@ -1538,6 +1725,10 @@ export default function App() {
       const pct = Math.min(100, Math.round((tick / totalTicks) * 100));
       setSimProgressPct(pct);
 
+      if (analysis.stepData.length === 0) {
+        setIsSimulating(false);
+        return;
+      }
       const sampleIdx = Math.min(
         analysis.stepData.length - 1,
         Math.floor((tick / totalTicks) * (analysis.stepData.length - 1))
@@ -1825,7 +2016,7 @@ export default function App() {
     const ny = snapToGrid ? Math.round(rawY / 16) * 16 : rawY;
     const isCircle = item.kind === 'summing_point';
     const newBlk: DiagramBlock = {
-      id: `${item.kind}-${Date.now().toString().slice(-4)}`,
+      id: `${item.kind}-${Date.now().toString(36).slice(-4)}-${nextIdSeqRef.current++}`,
       kind: item.kind as BlockKind,
       title: item.defaultTitle,
       x: nx,
@@ -1860,6 +2051,8 @@ export default function App() {
 
   const handleSelectPreset = (preset: ProjectPreset) => {
     pushSnapshot();
+    setIsSimulating(false);
+    setPlaybackErrorVal(null);
     setAiCustomSummary(null);
     setBaselineAnalysis(null);
     setHilPackets([]);
@@ -1965,7 +2158,7 @@ export default function App() {
             }}
             onAddWire={(fromBlockId, toBlockId, toPort) => {
               pushSnapshot();
-              const wireId = `user-w-${Date.now().toString().slice(-4)}`;
+              const wireId = `user-w-${Date.now().toString(36).slice(-4)}-${nextIdSeqRef.current++}`;
               setWires((prev) => [
                 ...prev,
                 { id: wireId, fromBlockId, fromPort: 'out', toBlockId, toPort },
@@ -1980,6 +2173,8 @@ export default function App() {
             onDropCatalogBlock={handleDropCatalogBlock}
             onResetDiagram={() => {
               pushSnapshot();
+              setIsSimulating(false);
+              setPlaybackErrorVal(null);
               setAiCustomSummary(null);
               setBaselineAnalysis(null);
               setHilPackets([]);

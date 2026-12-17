@@ -2,7 +2,8 @@ import dotenv from 'dotenv';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { FunctionDeclaration, GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type { FunctionDeclaration } from '@google/genai';
 
 dotenv.config();
 
@@ -10,7 +11,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
@@ -23,6 +24,7 @@ function getGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 22_000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -416,6 +418,7 @@ function validateAiContents(
 
 function parseGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err ?? '');
+  const errName = err instanceof Error ? err.name : '';
   let code = 500;
   try {
     const outer = JSON.parse(raw);
@@ -423,13 +426,25 @@ function parseGeminiError(err: unknown): { status: number; message: string } {
     const parsedCode = Number(inner?.code);
     if (Number.isFinite(parsedCode)) code = parsedCode;
   } catch {
-    if (raw.includes('503') || raw.includes('UNAVAILABLE')) code = 503;
+    if (
+      errName === 'TimeoutError' ||
+      errName === 'AbortError' ||
+      raw.includes('504') ||
+      raw.includes('DEADLINE_EXCEEDED') ||
+      raw.includes('ETIMEDOUT') ||
+      raw.toLowerCase().includes('timed out')
+    ) {
+      code = 504;
+    } else if (raw.includes('503') || raw.includes('UNAVAILABLE')) code = 503;
     else if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) code = 429;
     else if (raw.includes('400') || raw.includes('INVALID_ARGUMENT')) code = 400;
   }
 
   if (code === 429) {
     return { status: 429, message: 'AI service rate limit reached. Please retry in a few seconds.' };
+  }
+  if (code === 504) {
+    return { status: 504, message: 'AI service request timed out. Please retry shortly.' };
   }
   if (code === 503) {
     return { status: 503, message: 'AI service temporarily unavailable. Please retry shortly.' };
@@ -443,7 +458,7 @@ function parseGeminiError(err: unknown): { status: number; message: string } {
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  maxAttempts = 2
+  maxAttempts = 1
 ) {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -452,17 +467,17 @@ async function generateContentWithRetry(
     } catch (err) {
       lastErr = err;
       const parsed = parseGeminiError(err);
-      const isTransient = parsed.status === 503 || parsed.status === 429;
+      const isTransient = parsed.status === 503 || parsed.status === 429 || parsed.status === 504;
       if (!isTransient) {
         throw err;
       }
       if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 600 * attempt));
+        await new Promise((r) => setTimeout(r, 500 * attempt));
       }
     }
   }
 
-  // Fallback to free-tier flash-lite when primary model experiences temporary capacity spike
+  // Fallback to flash-lite when primary model experiences capacity spike or timeout
   const fallbackConfig = params.config ? { ...params.config } : undefined;
   if (fallbackConfig && 'thinkingConfig' in fallbackConfig) {
     delete (fallbackConfig as Record<string, unknown>).thinkingConfig;
@@ -476,11 +491,11 @@ async function generateContentWithRetry(
       });
     } catch (err) {
       const parsed = parseGeminiError(err);
-      const isTransient = parsed.status === 503 || parsed.status === 429;
+      const isTransient = parsed.status === 503 || parsed.status === 429 || parsed.status === 504;
       if (!isTransient || fbAttempt === 2) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, 600));
     }
   }
   throw lastErr;

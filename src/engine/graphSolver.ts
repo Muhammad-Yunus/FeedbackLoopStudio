@@ -334,8 +334,11 @@ function createBlockRuntime(
     }
     case 'sliding_mode':
       return { ...base, mode: 'sliding_mode' };
-    case 'bang_bang':
-      return { ...base, mode: 'bang_bang', lastOutput: block.params.satMax ?? 6.0 };
+    case 'bang_bang': {
+      const rawLo = block.params.satMin ?? -6.0;
+      const rawHi = block.params.satMax ?? 6.0;
+      return { ...base, mode: 'bang_bang', lastOutput: Math.max(rawLo, rawHi) };
+    }
     case 'integrator_antiwindup':
       return { ...base, mode: 'integrator_antiwindup' };
     case 'derivative':
@@ -360,8 +363,11 @@ function createBlockRuntime(
       return { ...base, mode: 'dead_zone' };
     case 'backlash':
       return { ...base, mode: 'backlash' };
-    case 'hysteresis_relay':
-      return { ...base, mode: 'hysteresis_relay', lastOutput: block.params.satMin ?? -4 };
+    case 'hysteresis_relay': {
+      const rawLo = block.params.satMin ?? -4;
+      const rawHi = block.params.satMax ?? 4;
+      return { ...base, mode: 'hysteresis_relay', lastOutput: Math.min(rawLo, rawHi) };
+    }
     case 'quantizer':
       return { ...base, mode: 'quantizer' };
     case 'zoh':
@@ -455,7 +461,9 @@ function evalBlockOutput(
           ((2 * kd * N) / denom) * (inputVal - rt.prevInput);
         const uRaw = kp * inputVal + ki * nextInt + dNext;
         if (p.satMin !== undefined || p.satMax !== undefined) {
-          return Math.max(p.satMin ?? -1e4, Math.min(p.satMax ?? 1e4, uRaw));
+          const rawLo = p.satMin ?? -1e4;
+          const rawHi = p.satMax ?? 1e4;
+          return Math.max(Math.min(rawLo, rawHi), Math.min(Math.max(rawLo, rawHi), uRaw));
         }
         return uRaw;
       }
@@ -472,9 +480,9 @@ function evalBlockOutput(
       const ePred = inputVal - (yModel - yDelayed);
       const deriv = kd * N * (ePred - rt.derivState);
       const uRaw = kp * ePred + ki * rt.integral + deriv;
-      const uMin = p.satMin ?? -25;
-      const uMax = p.satMax ?? 25;
-      return Math.max(uMin, Math.min(uMax, uRaw));
+      const rawLo = p.satMin ?? -25;
+      const rawHi = p.satMax ?? 25;
+      return Math.max(Math.min(rawLo, rawHi), Math.min(Math.max(rawLo, rawHi), uRaw));
     }
 
     case 'sliding_mode': {
@@ -488,8 +496,10 @@ function evalBlockOutput(
     }
 
     case 'bang_bang': {
-      const hi = p.satMax ?? 6.0;
-      const lo = p.satMin ?? -6.0;
+      const rawLo = p.satMin ?? -6.0;
+      const rawHi = p.satMax ?? 6.0;
+      const lo = Math.min(rawLo, rawHi);
+      const hi = Math.max(rawLo, rawHi);
       const hys = Math.max(0, p.deadband ?? 0.05);
       if (inputVal > hys) return hi;
       if (inputVal < -hys) return lo;
@@ -498,8 +508,10 @@ function evalBlockOutput(
 
     case 'integrator_antiwindup': {
       const k = p.gain ?? 1.0;
-      const lo = p.satMin ?? -5;
-      const hi = p.satMax ?? 5;
+      const rawLo = p.satMin ?? -5;
+      const rawHi = p.satMax ?? 5;
+      const lo = Math.min(rawLo, rawHi);
+      const hi = Math.max(rawLo, rawHi);
       return Math.max(lo, Math.min(hi, k * rt.integral));
     }
 
@@ -510,9 +522,9 @@ function evalBlockOutput(
     }
 
     case 'saturation': {
-      const uMin = p.satMin ?? -12;
-      const uMax = p.satMax ?? 12;
-      return Math.max(uMin, Math.min(uMax, inputVal));
+      const rawLo = p.satMin ?? -12;
+      const rawHi = p.satMax ?? 12;
+      return Math.max(Math.min(rawLo, rawHi), Math.min(Math.max(rawLo, rawHi), inputVal));
     }
 
     case 'dead_zone': {
@@ -530,8 +542,10 @@ function evalBlockOutput(
 
     case 'hysteresis_relay': {
       const th = Math.max(0.01, p.deadband ?? 0.2);
-      const hi = p.satMax ?? 4;
-      const lo = p.satMin ?? -4;
+      const rawLo = p.satMin ?? -4;
+      const rawHi = p.satMax ?? 4;
+      const lo = Math.min(rawLo, rawHi);
+      const hi = Math.max(rawLo, rawHi);
       if (inputVal >= th) return hi;
       if (inputVal <= -th) return lo;
       return rt.lastOutput;
@@ -565,9 +579,9 @@ function evalBlockOutput(
       return inputVal + (p.dcOffset ?? 0.2);
 
     case 'pwm_dac_out': {
-      const lo = p.satMin ?? 0;
-      const hi = p.satMax ?? 100;
-      return Math.max(lo, Math.min(hi, inputVal));
+      const rawLo = p.satMin ?? 0;
+      const rawHi = p.satMax ?? 100;
+      return Math.max(Math.min(rawLo, rawHi), Math.min(Math.max(rawLo, rawHi), inputVal));
     }
 
     case 'delay': {
@@ -659,8 +673,10 @@ function advanceBlockRuntime(
           ((2 - N * ts) / denom) * rt.derivState +
           ((2 * kd * N) / denom) * (inputVal - rt.prevInput);
         const uUnsat = kp * inputVal + ki * nextInt + dNext;
-        const uMin = p.satMin ?? -1e4;
-        const uMax = p.satMax ?? 1e4;
+        const rawLo = p.satMin ?? -1e4;
+        const rawHi = p.satMax ?? 1e4;
+        const uMin = Math.min(rawLo, rawHi);
+        const uMax = Math.max(rawLo, rawHi);
         if (!((uUnsat > uMax && inputVal > 0) || (uUnsat < uMin && inputVal < 0))) {
           rt.integral = nextInt;
         }
@@ -676,8 +692,10 @@ function advanceBlockRuntime(
       const yModel = rt.modelSs ? evalCanonicalOutput(rt.modelSs, outputVal) : 0;
       const yDelayed = rt.delayBuffer.length > 0 ? rt.delayBuffer[rt.delayWriteIdx] : yModel;
       const ePred = inputVal - (yModel - yDelayed);
-      const uMin = p.satMin ?? -25;
-      const uMax = p.satMax ?? 25;
+      const rawLo = p.satMin ?? -25;
+      const rawHi = p.satMax ?? 25;
+      const uMin = Math.min(rawLo, rawHi);
+      const uMax = Math.max(rawLo, rawHi);
       const kp = p.kp ?? 2.8;
       const ki = p.ki ?? 2.0;
       const kd = p.kd ?? 0.0;
@@ -720,8 +738,10 @@ function advanceBlockRuntime(
 
     case 'integrator_antiwindup': {
       const k = p.gain ?? 1.0;
-      const lo = p.satMin ?? -5;
-      const hi = p.satMax ?? 5;
+      const rawLo = p.satMin ?? -5;
+      const rawHi = p.satMax ?? 5;
+      const lo = Math.min(rawLo, rawHi);
+      const hi = Math.max(rawLo, rawHi);
       const nextInt = rt.integral + 0.5 * (inputVal + uNextPred) * dt;
       const nextOut = k * nextInt;
       if (!((nextOut > hi && k * inputVal > 0) || (nextOut < lo && k * inputVal < 0))) {
@@ -1730,7 +1750,55 @@ export function analyzeDiagramGraph(
       }
     }
 
-    // Step 5c: Propagate algebraic network until Gauss-Seidel residual converges (up to 6 passes)
+    // Step 5c: Propagate algebraic network until Gauss-Seidel residual converges;
+    // if an expansive algebraic feedback loop (|L| >= 1) oscillates, switch to damped Anderson-1 secant mixing
+    const algNodes = evalOrder.filter(
+      (b) => b.kind === 'summing_point' || !isStrictlyProperBlock(runtimes.get(b.id)!)
+    );
+    const snapshotInitial = new Map<string, number>();
+    for (const b of algNodes) {
+      snapshotInitial.set(b.id, nodeOutputs.get(b.id) ?? 0);
+    }
+
+    const evalSinglePassGS = (baseOutputs: Map<string, number>) => {
+      const nextOutputs = new Map<string, number>(baseOutputs);
+      const nextInputs = new Map<string, number>();
+      const computed = new Set<string>();
+      for (const b of algNodes) {
+        const incoming = inWires.get(b.id) ?? [];
+        let sumIn = 0;
+        for (const w of incoming) {
+          const sig = computed.has(w.fromBlockId)
+            ? (nextOutputs.get(w.fromBlockId) ?? 0)
+            : (baseOutputs.get(w.fromBlockId) ?? 0);
+          sumIn += getWireSign(b, w) * sig;
+        }
+        if (distEnabled && plantBlock && b.id === plantBlock.id && t >= distTime) {
+          sumIn += distAmp;
+        }
+        nextInputs.set(b.id, sumIn);
+        if (b.kind === 'summing_point') {
+          nextOutputs.set(b.id, Math.max(-1e4, Math.min(1e4, sumIn)));
+        } else {
+          const rt = runtimes.get(b.id)!;
+          const out = evalBlockOutput(
+            rt,
+            sumIn,
+            r,
+            t,
+            actualDt,
+            outerDirectBlockIds.has(b.id)
+          );
+          nextOutputs.set(b.id, Number.isFinite(out) ? Math.max(-1e4, Math.min(1e4, out)) : 0);
+        }
+        computed.add(b.id);
+      }
+      return { nextOutputs, nextInputs };
+    };
+
+    let gsPrevDelta = Infinity;
+    let gsDiverging = false;
+
     for (let pass = 0; pass < 6; pass++) {
       let maxDelta = 0;
       for (const b of evalOrder) {
@@ -1768,6 +1836,89 @@ export function analyzeDiagramGraph(
         }
       }
       if (pass >= 1 && maxDelta < 1e-6) break;
+      if (pass >= 2 && maxDelta > 1e-4 && maxDelta >= gsPrevDelta * 0.95) {
+        gsDiverging = true;
+        break;
+      }
+      gsPrevDelta = maxDelta;
+    }
+
+    if (gsDiverging && algNodes.length > 0) {
+      // Restore clean pre-oscillation iterate and run Anderson-1 accelerated Gauss-Seidel fixed-point
+      let xCurr = new Map<string, number>(nodeOutputs);
+      for (const b of algNodes) {
+        xCurr.set(b.id, snapshotInitial.get(b.id) ?? 0);
+      }
+      let prevX: Map<string, number> | null = null;
+      let prevR: Map<string, number> | null = null;
+      let prevT: Map<string, number> | null = null;
+
+      for (let iter = 0; iter < 24; iter++) {
+        const { nextOutputs: tCurr, nextInputs } = evalSinglePassGS(xCurr);
+        let maxRes = 0;
+        const rCurr = new Map<string, number>();
+        for (const b of algNodes) {
+          const rv = (tCurr.get(b.id) ?? 0) - (xCurr.get(b.id) ?? 0);
+          rCurr.set(b.id, rv);
+          maxRes = Math.max(maxRes, Math.abs(rv));
+        }
+
+        if (maxRes < 1e-7) {
+          for (const b of algNodes) {
+            nodeOutputs.set(b.id, tCurr.get(b.id) ?? 0);
+            nodeInputs.set(b.id, nextInputs.get(b.id) ?? 0);
+          }
+          break;
+        }
+
+        const xNext = new Map<string, number>(xCurr);
+        if (prevX && prevR && prevT) {
+          let num = 0;
+          let den = 0;
+          for (const b of algNodes) {
+            const rk = rCurr.get(b.id) ?? 0;
+            const dr = rk - (prevR.get(b.id) ?? 0);
+            num += rk * dr;
+            den += dr * dr;
+          }
+          if (den > 1e-18) {
+            const theta = Math.max(-10, Math.min(10, num / den));
+            const mixBeta = 0.85;
+            for (const b of algNodes) {
+              const id = b.id;
+              const xBar = (xCurr.get(id) ?? 0) - theta * ((xCurr.get(id) ?? 0) - (prevX.get(id) ?? 0));
+              const tBar = (tCurr.get(id) ?? 0) - theta * ((tCurr.get(id) ?? 0) - (prevT.get(id) ?? 0));
+              const blended = (1 - mixBeta) * xBar + mixBeta * tBar;
+              xNext.set(id, Number.isFinite(blended) ? Math.max(-1e4, Math.min(1e4, blended)) : 0);
+            }
+          } else {
+            for (const b of algNodes) {
+              const val = (xCurr.get(b.id) ?? 0) + 0.1 * (rCurr.get(b.id) ?? 0);
+              xNext.set(b.id, Number.isFinite(val) ? Math.max(-1e4, Math.min(1e4, val)) : 0);
+            }
+          }
+        } else {
+          // Small initial probe step to measure algebraic loop sensitivity cleanly
+          const stepScale = Math.min(0.15, 1 / Math.max(2, maxRes));
+          for (const b of algNodes) {
+            const val = (xCurr.get(b.id) ?? 0) + stepScale * (rCurr.get(b.id) ?? 0);
+            xNext.set(b.id, Number.isFinite(val) ? Math.max(-1e4, Math.min(1e4, val)) : 0);
+          }
+        }
+
+        prevX = xCurr;
+        prevR = rCurr;
+        prevT = tCurr;
+        xCurr = xNext;
+
+        if (iter === 23) {
+          const finalEval = evalSinglePassGS(xCurr);
+          for (const b of algNodes) {
+            nodeOutputs.set(b.id, xCurr.get(b.id) ?? 0);
+            nodeInputs.set(b.id, finalEval.nextInputs.get(b.id) ?? 0);
+          }
+        }
+      }
     }
 
     // Step 5d: Evaluate sinks & extract key scope/error/control signals

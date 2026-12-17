@@ -211,10 +211,14 @@ export const ExpandedPlotsModal: React.FC<{
   const bodeWrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setViewMode(initialFocus);
-    }
-  }, [open, initialFocus]);
+    if (!open) return;
+    setViewMode(initialFocus);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, initialFocus, onClose]);
 
   if (!open) return null;
 
@@ -274,7 +278,7 @@ export const ExpandedPlotsModal: React.FC<{
                     filename: `${fileStem}_charts_combined.png`,
                     projectTitle: projectFilename,
                     metricsSubtitle: combinedSubtitle,
-                  });
+                  }).catch(() => false);
                 }}
                 className="h-[26px] px-2.5 rounded-[4px] bg-white border border-[#D1D1D1] hover:bg-[#EBF3FC] hover:border-[#B3D6F2] text-[#242424] hover:text-[#0078D4] text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
                 title="Download both Step Response & Bode Plot together as a single PNG"
@@ -287,6 +291,7 @@ export const ExpandedPlotsModal: React.FC<{
             <button
               type="button"
               onClick={onClose}
+              aria-label="Close Expanded Plots"
               className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#E5E5E5] cursor-pointer"
             >
               <Dismiss16Regular className="w-4 h-4" />
@@ -354,7 +359,7 @@ export const ExpandedPlotsModal: React.FC<{
                         filename: `${fileStem}_step_response.png`,
                         title: `${projectFilename} — ${analysis.compiled.isStepLike ? 'Step Response' : 'Time Response'}`,
                         subtitle: stepSubtitle,
-                      });
+                      }).catch(() => false);
                     }}
                     className="h-[24px] px-2 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[#242424] text-[10.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
                   >
@@ -400,7 +405,7 @@ export const ExpandedPlotsModal: React.FC<{
                         filename: `${fileStem}_bode_plot.png`,
                         title: `${projectFilename} — Bode Magnitude & Phase`,
                         subtitle: bodeSubtitle,
-                      });
+                      }).catch(() => false);
                     }}
                     className="h-[24px] px-2 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[#242424] text-[10.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
                   >

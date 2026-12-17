@@ -212,14 +212,15 @@ export async function downloadCombinedChartsPng(options: {
   ]);
 
   const cardW = 620;
-  const stepH = Math.round((stepImg.vbH / stepImg.vbW) * cardW);
-  const bodeH = Math.round((bodeImg.vbH / bodeImg.vbW) * cardW);
+  const cardPad = 14;
+  const innerPlotW = cardW - cardPad * 2;
+  const stepH = Math.round((stepImg.vbH / stepImg.vbW) * innerPlotW);
+  const bodeH = Math.round((bodeImg.vbH / bodeImg.vbW) * innerPlotW);
   const plotAreaH = Math.max(stepH, bodeH);
 
   const pad = 24;
   const gap = 22;
   const headerH = metricsSubtitle ? 62 : 46;
-  const cardPad = 14;
   const cardTitleH = 24;
 
   const totalW = pad * 2 + cardW * 2 + gap;
