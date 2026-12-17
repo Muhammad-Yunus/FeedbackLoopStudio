@@ -1,17 +1,19 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import { Dismiss16Regular } from '@fluentui/react-icons';
 import {
   computeNyquistCriteria,
+  computePhaseTrajectory,
   computeRootLocus,
   formatMarginDb,
   formatPhaseMargin,
 } from '../engine/controlMath';
-import type { StabilityAnalysis } from '../types/control';
+import type { DiagramBlock, StabilityAnalysis } from '../types/control';
 
 interface NyquistModalProps {
   open: boolean;
   onClose: () => void;
   analysis: StabilityAnalysis;
+  blocks?: DiagramBlock[];
   kp: number;
   ki: number;
   kd: number;
@@ -23,6 +25,7 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
   open,
   onClose,
   analysis,
+  blocks = [],
   kp,
   ki,
   kd,
@@ -30,9 +33,30 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
   const nyqClipId = useId();
   const spClipId = useId();
   const rlClipId = useId();
+  const phaseClipId = useId();
   const [hoveredBranchIdx, setHoveredBranchIdx] = useState<number | null>(null);
   const [hoveredStepIdx, setHoveredStepIdx] = useState<number | null>(null);
   const [nyqZoomCrit, setNyqZoomCrit] = useState<boolean>(true);
+  const xySinkBlock = useMemo(() => blocks.find((b) => b.kind === 'xy_phase_sink') ?? null, [blocks]);
+  const [showPhasePortrait, setShowPhasePortrait] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (xySinkBlock) {
+      setShowPhasePortrait(true);
+    }
+  }, [xySinkBlock]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   const rootLocus = useMemo(
     () => computeRootLocus(analysis.openLoopNum, analysis.openLoopDen),
@@ -43,6 +67,13 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
     () => computeNyquistCriteria(analysis.openLoopDen, analysis.closedLoopPoles),
     [analysis.openLoopDen, analysis.closedLoopPoles]
   );
+
+  const phaseTrajectory = useMemo(() => {
+    const rawSig = xySinkBlock
+      ? analysis.nodeSignals[xySinkBlock.id]
+      : analysis.stepData.map((pt) => pt.y);
+    return computePhaseTrajectory(rawSig ?? [], analysis.stepData);
+  }, [xySinkBlock, analysis.nodeSignals, analysis.stepData]);
 
   if (!open) return null;
 
@@ -129,8 +160,8 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-[1060px] bg-white border border-[#E0E0E0] rounded-[8px] fluent-elevation-8 overflow-hidden"
       >
-        <div className="h-[42px] px-4 bg-[#F3F3F3] border-b border-[#E0E0E0] flex items-center justify-between">
-          <div>
+        <div className="h-[42px] px-4 bg-[#F3F3F3] border-b border-[#E0E0E0] flex items-center justify-between gap-2">
+          <div className="min-w-0 truncate">
             <span className="text-[13.5px] font-semibold text-[#242424]">
               Nyquist, S-Plane Pole-Zero &amp; Root Locus Analyzer
             </span>
@@ -138,13 +169,27 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
               Kp={kp.toFixed(2)}, Ki={ki.toFixed(2)}, Kd={kd.toFixed(2)}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#E5E5E5] cursor-pointer"
-          >
-            <Dismiss16Regular className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowPhasePortrait((v) => !v)}
+              className={`h-[24px] px-2.5 rounded-[4px] border text-[11px] font-medium cursor-pointer transition-colors ${
+                showPhasePortrait
+                  ? 'bg-[#EBF3FC] border-[#0078D4] text-[#0078D4]'
+                  : 'bg-white border-[#D1D1D1] text-[#242424] hover:bg-[#F5F5F5]'
+              }`}
+            >
+              {showPhasePortrait ? 'Hide Phase Portrait' : 'XY Phase Portrait (x, dx/dt)'}
+            </button>
+            <button
+              type="button"
+              aria-label="Close Nyquist Modal"
+              onClick={onClose}
+              className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#616161] hover:bg-[#E5E5E5] cursor-pointer"
+            >
+              <Dismiss16Regular className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="p-4 grid grid-cols-1 lg:grid-cols-3 gap-3.5">
@@ -413,6 +458,73 @@ export const NyquistModal: React.FC<NyquistModalProps> = ({
             </svg>
           </div>
         </div>
+
+        {showPhasePortrait && phaseTrajectory.points.length >= 2 && (() => {
+          const pw = 640;
+          const ph = 180;
+          const ppadL = 44;
+          const ppadR = 18;
+          const ppadT = 16;
+          const ppadB = 26;
+          const xSpan = Math.max(0.2, phaseTrajectory.xMax - phaseTrajectory.xMin);
+          const dxSpan = Math.max(0.2, phaseTrajectory.dxMax - phaseTrajectory.dxMin);
+          const xLo = phaseTrajectory.xMin - 0.08 * xSpan;
+          const xHi = phaseTrajectory.xMax + 0.08 * xSpan;
+          const dxLo = phaseTrajectory.dxMin - 0.1 * dxSpan;
+          const dxHi = phaseTrajectory.dxMax + 0.1 * dxSpan;
+          const mapPx = (x: number) => ppadL + ((x - xLo) / (xHi - xLo)) * (pw - ppadL - ppadR);
+          const mapPy = (dx: number) => ppadT + (ph - ppadT - ppadB) - ((dx - dxLo) / (dxHi - dxLo)) * (ph - ppadT - ppadB);
+          const trajD = phaseTrajectory.points
+            .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${mapPx(pt.x).toFixed(1)} ${mapPy(pt.dx).toFixed(1)}`)
+            .join(' ');
+          const startPt = phaseTrajectory.points[0];
+          const endPt = phaseTrajectory.points[phaseTrajectory.points.length - 1];
+          return (
+            <div className="px-4 pb-3">
+              <div className="border border-[#E0E0E0] rounded-[6px] p-2.5 bg-[#FAFAFA]">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                  <span className="text-[12px] font-semibold text-[#242424]">
+                    XY Phase Portrait (x vs dx/dt) — {xySinkBlock ? `${xySinkBlock.title} (${xySinkBlock.id})` : 'System Output y(t)'}
+                  </span>
+                  <span className="text-[10.5px] font-mono-code text-[#616161] tabular-nums">
+                    x∈[{phaseTrajectory.xMin.toFixed(2)}, {phaseTrajectory.xMax.toFixed(2)}] · dx/dt∈[{phaseTrajectory.dxMin.toFixed(2)}, {phaseTrajectory.dxMax.toFixed(2)}] · Final ‖(x,ẋ)‖={phaseTrajectory.finalRadius.toFixed(3)}
+                  </span>
+                </div>
+                <svg viewBox={`0 0 ${pw} ${ph}`} className="w-full h-[155px] bg-white border border-[#E5E5E5] rounded">
+                  <defs>
+                    <clipPath id={phaseClipId}>
+                      <rect x={ppadL} y={ppadT} width={pw - ppadL - ppadR} height={ph - ppadT - ppadB} />
+                    </clipPath>
+                  </defs>
+                  {xLo <= 0 && xHi >= 0 && (
+                    <line x1={mapPx(0)} y1={ppadT} x2={mapPx(0)} y2={ph - ppadB} stroke="#D1D1D1" strokeWidth="1" strokeDasharray="3 3" />
+                  )}
+                  {dxLo <= 0 && dxHi >= 0 && (
+                    <line x1={ppadL} y1={mapPy(0)} x2={pw - ppadR} y2={mapPy(0)} stroke="#D1D1D1" strokeWidth="1" strokeDasharray="3 3" />
+                  )}
+                  <rect x={ppadL} y={ppadT} width={pw - ppadL - ppadR} height={ph - ppadT - ppadB} fill="none" stroke="#CCCCCC" strokeWidth="0.9" />
+                  <g clipPath={`url(#${phaseClipId})`}>
+                    <path d={trajD} fill="none" stroke="#0078D4" strokeWidth="1.8" />
+                    <circle cx={mapPx(startPt.x)} cy={mapPy(startPt.dx)} r="3.8" fill="#107C10" stroke="#FFFFFF" strokeWidth="1" />
+                    <circle cx={mapPx(endPt.x)} cy={mapPy(endPt.dx)} r="3.8" fill="#C42B1C" stroke="#FFFFFF" strokeWidth="1" />
+                  </g>
+                  <text x={(ppadL + pw - ppadR) / 2} y={ph - 6} textAnchor="middle" className="fill-[#616161] text-[9px]">
+                    State x(t) (Green: t=0, Red: t=Tsim)
+                  </text>
+                  <text
+                    x={13}
+                    y={ph / 2}
+                    transform={`rotate(-90 13 ${ph / 2})`}
+                    textAnchor="middle"
+                    className="fill-[#616161] text-[9px]"
+                  >
+                    dx/dt
+                  </text>
+                </svg>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Summary Strip */}
         <div className="px-4 pb-4 flex flex-wrap items-center justify-between gap-3 text-[12px] tabular-nums">

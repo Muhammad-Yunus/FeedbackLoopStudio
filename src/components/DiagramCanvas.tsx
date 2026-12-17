@@ -9,7 +9,16 @@ import {
   ShieldCheckmark16Regular,
   Image16Regular,
 } from '@fluentui/react-icons';
-import { formatPoly, getBlockTransferFunction, parsePolyInput, solveLqrServoGains } from '../engine/controlMath';
+import {
+  computePhaseTrajectory,
+  computeSignalProbeStats,
+  formatMarginDb,
+  formatPhaseMargin,
+  formatPoly,
+  getBlockTransferFunction,
+  parsePolyInput,
+  solveLqrServoGains,
+} from '../engine/controlMath';
 import type {
   BlockCatalogItem,
   DiagramBlock,
@@ -55,6 +64,9 @@ interface DiagramCanvasProps {
   robustnessEnabled: boolean;
   onToggleRobustness: () => void;
   onExportCanvasImage?: () => void;
+  phaseMarginDeg?: number;
+  gainMarginDb?: number;
+  gainCrossoverFreq?: number;
 }
 
 const SOLVER_LABELS: Record<SolverMethod, string> = {
@@ -84,6 +96,16 @@ const TF_RENDER_KINDS = new Set([
   'state_space',
   'derivative',
 ]);
+
+function parseFiniteInput(raw: string, min?: number, max?: number): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '-' || trimmed === '.' || trimmed === '-.') return null;
+  let val = Number(trimmed);
+  if (!Number.isFinite(val)) return null;
+  if (min !== undefined) val = Math.max(min, val);
+  if (max !== undefined) val = Math.min(max, val);
+  return val;
+}
 
 function parseFiniteInput(raw: string, min?: number, max?: number): number | null {
   const trimmed = raw.trim();
@@ -130,6 +152,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   robustnessEnabled,
   onToggleRobustness,
   onExportCanvasImage,
+  phaseMarginDeg,
+  gainMarginDb,
+  gainCrossoverFreq,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [solverMenuOpen, setSolverMenuOpen] = useState(false);
@@ -1074,11 +1099,70 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </span>
                 )}
 
-                {(block.kind === 'scope' || block.kind === 'xy_phase_sink') && (
-                  <div className="ml-2 w-[38px] h-[34px] rounded-[4px] border border-[#9E9E9E] bg-[#F3F3F3] flex items-center justify-center">
-                    <div className="w-[26px] h-[22px] rounded-[2px] border border-[#BDBDBD] bg-white" />
-                  </div>
-                )}
+                {block.kind === 'scope' && (() => {
+                  const sig = nodeSignals[block.id];
+                  let miniPath = '';
+                  if (sig && sig.length >= 2) {
+                    let lo = Infinity;
+                    let hi = -Infinity;
+                    for (const v of sig) {
+                      if (v < lo) lo = v;
+                      if (v > hi) hi = v;
+                    }
+                    const span = Math.max(0.1, hi - lo);
+                    const stride = Math.max(1, Math.floor(sig.length / 28));
+                    const pts: string[] = [];
+                    for (let i = 0; i < sig.length; i += stride) {
+                      const px = 1 + (i / (sig.length - 1)) * 24;
+                      const py = 20 - ((sig[i] - lo) / span) * 18;
+                      pts.push(`${pts.length === 0 ? 'M' : 'L'}${px.toFixed(1)} ${py.toFixed(1)}`);
+                    }
+                    miniPath = pts.join(' ');
+                  }
+                  return (
+                    <div className="ml-2 w-[38px] h-[34px] rounded-[4px] border border-[#9E9E9E] bg-[#F3F3F3] flex items-center justify-center">
+                      <div className="w-[26px] h-[22px] rounded-[2px] border border-[#BDBDBD] bg-white overflow-hidden">
+                        {miniPath && (
+                          <svg width="26" height="22" viewBox="0 0 26 22">
+                            <path d={miniPath} fill="none" stroke="#0078D4" strokeWidth="1.25" />
+                          </svg>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {block.kind === 'xy_phase_sink' && (() => {
+                  const sig = nodeSignals[block.id];
+                  const traj = sig && sig.length >= 2 ? computePhaseTrajectory(sig, stepData) : null;
+                  let miniPath = '';
+                  if (traj && traj.points.length >= 2) {
+                    const xSpan = Math.max(0.1, traj.xMax - traj.xMin);
+                    const dxSpan = Math.max(0.1, traj.dxMax - traj.dxMin);
+                    const stride = Math.max(1, Math.floor(traj.points.length / 36));
+                    const pts: string[] = [];
+                    for (let i = 0; i < traj.points.length; i += stride) {
+                      const pt = traj.points[i];
+                      const px = 2 + ((pt.x - traj.xMin) / xSpan) * 22;
+                      const py = 20 - ((pt.dx - traj.dxMin) / dxSpan) * 18;
+                      pts.push(`${pts.length === 0 ? 'M' : 'L'}${px.toFixed(1)} ${py.toFixed(1)}`);
+                    }
+                    miniPath = pts.join(' ');
+                  }
+                  return (
+                    <div className="ml-2 w-[38px] h-[34px] rounded-[4px] border border-[#9E9E9E] bg-[#F3F3F3] flex items-center justify-center">
+                      <div className="w-[26px] h-[22px] rounded-[2px] border border-[#BDBDBD] bg-white overflow-hidden">
+                        {miniPath && (
+                          <svg width="26" height="22" viewBox="0 0 26 22">
+                            <line x1="13" y1="0" x2="13" y2="22" stroke="#E5E5E5" strokeWidth="0.7" />
+                            <line x1="0" y1="11" x2="26" y2="11" stroke="#E5E5E5" strokeWidth="0.7" />
+                            <path d={miniPath} fill="none" stroke="#008272" strokeWidth="1.2" />
+                          </svg>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {block.kind === 'sensor' && (
                   <span className="text-[11px] font-mono-code text-[#616161]">
@@ -1086,16 +1170,29 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   </span>
                 )}
 
+                {block.kind === 'bode_probe' && (() => {
+                  const stats = computeSignalProbeStats(nodeSignals[block.id] ?? [], stepData);
+                  return (
+                    <div className="flex flex-col items-center leading-tight">
+                      <span className="text-[10.5px] font-mono-code text-[#0078D4] font-semibold">
+                        H(jω)
+                      </span>
+                      {stats && (
+                        <span className="text-[8.5px] font-mono-code text-[#616161] tabular-nums">
+                          RMS {stats.rms.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {(block.kind === 'webserial_out' ||
                   block.kind === 'webserial_in' ||
-                  block.kind === 'pwm_dac_out' ||
-                  block.kind === 'bode_probe') && (
+                  block.kind === 'pwm_dac_out') && (
                   <span className="text-[10.5px] font-mono-code text-[#0078D4] font-semibold">
-                    {block.kind === 'bode_probe'
-                      ? 'H(jω)'
-                      : block.kind === 'pwm_dac_out'
-                        ? `PWM${block.params.hilChannel ?? 1}`
-                        : `CH${block.params.hilChannel ?? 1}`}
+                    {block.kind === 'pwm_dac_out'
+                      ? `PWM${block.params.hilChannel ?? 1}`
+                      : `CH${block.params.hilChannel ?? 1}`}
                   </span>
                 )}
               </div>
@@ -2402,6 +2499,81 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
               </div>
             </div>
           )}
+
+          {/* Live XY Phase Portrait Plot for xy_phase_sink */}
+          {selectedBlock.kind === 'xy_phase_sink' && (() => {
+            const traj = computePhaseTrajectory(nodeSignals[selectedBlock.id] ?? [], stepData);
+            if (traj.points.length < 2) {
+              return (
+                <div className="text-[11px] text-[#616161] py-1">
+                  Wire a plant or state signal into this XY Phase Sink to trace (x, dx/dt).
+                </div>
+              );
+            }
+            const W = 250;
+            const H = 132;
+            const pad = 16;
+            const xSpan = Math.max(0.2, traj.xMax - traj.xMin);
+            const dxSpan = Math.max(0.2, traj.dxMax - traj.dxMin);
+            const xLo = traj.xMin - 0.08 * xSpan;
+            const xHi = traj.xMax + 0.08 * xSpan;
+            const dxLo = traj.dxMin - 0.1 * dxSpan;
+            const dxHi = traj.dxMax + 0.1 * dxSpan;
+            const mapPx = (x: number) => pad + ((x - xLo) / (xHi - xLo)) * (W - 2 * pad);
+            const mapPy = (dx: number) => pad + (H - 2 * pad) - ((dx - dxLo) / (dxHi - dxLo)) * (H - 2 * pad);
+            const pathD = traj.points
+              .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${mapPx(pt.x).toFixed(1)} ${mapPy(pt.dx).toFixed(1)}`)
+              .join(' ');
+            const p0 = traj.points[0];
+            const pN = traj.points[traj.points.length - 1];
+            return (
+              <div className="space-y-1.5">
+                <div className="text-[10.5px] font-semibold text-[#242424]">
+                  Phase Portrait (x vs dx/dt)
+                </div>
+                <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-[132px] bg-[#FAFAFA] border border-[#E0E0E0] rounded">
+                  {xLo <= 0 && xHi >= 0 && (
+                    <line x1={mapPx(0)} y1={pad} x2={mapPx(0)} y2={H - pad} stroke="#D1D1D1" strokeWidth="1" strokeDasharray="3 3" />
+                  )}
+                  {dxLo <= 0 && dxHi >= 0 && (
+                    <line x1={pad} y1={mapPy(0)} x2={W - pad} y2={mapPy(0)} stroke="#D1D1D1" strokeWidth="1" strokeDasharray="3 3" />
+                  )}
+                  <path d={pathD} fill="none" stroke="#008272" strokeWidth="1.6" />
+                  <circle cx={mapPx(p0.x)} cy={mapPy(p0.dx)} r="3.2" fill="#107C10" />
+                  <circle cx={mapPx(pN.x)} cy={mapPy(pN.dx)} r="3.2" fill="#C42B1C" />
+                </svg>
+                <div className="text-[10px] font-mono-code text-[#616161] tabular-nums">
+                  x∈[{traj.xMin.toFixed(2)}, {traj.xMax.toFixed(2)}] · ẋ∈[{traj.dxMin.toFixed(2)}, {traj.dxMax.toFixed(2)}]
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Live Frequency & Time Probe Readout for bode_probe */}
+          {selectedBlock.kind === 'bode_probe' && (() => {
+            const pStats = computeSignalProbeStats(nodeSignals[selectedBlock.id] ?? [], stepData);
+            return (
+              <div className="space-y-1 text-[10.5px] font-mono-code bg-[#FAFAFA] border border-[#E5E5E5] rounded p-2 tabular-nums">
+                <div className="font-semibold text-[#242424] font-sans">
+                  Probed Signal &amp; Loop FRF Telemetry
+                </div>
+                {pStats ? (
+                  <>
+                    <div>RMS: {pStats.rms.toFixed(3)} · Pk-Pk: {pStats.peakToPeak.toFixed(3)}</div>
+                    <div>
+                      Mean: {pStats.mean.toFixed(3)} · Dom Freq:{' '}
+                      {pStats.dominantFreqHz > 0 ? `${pStats.dominantFreqHz.toFixed(2)} Hz` : 'DC / Step'}
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-[#616161]">Wire a loop signal into this H(jω) Probe.</div>
+                )}
+                <div className="pt-1 border-t border-[#E5E5E5] text-[#005A9E]">
+                  Loop: PM={phaseMarginDeg !== undefined ? formatPhaseMargin(phaseMarginDeg) : '—'} · GM={gainMarginDb !== undefined ? formatMarginDb(gainMarginDb) : '—'} · ωgc={gainCrossoverFreq && gainCrossoverFreq > 0 ? `${gainCrossoverFreq.toFixed(2)} rad/s` : 'N/A'}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="mt-2.5 pt-2 border-t border-[#EAEAEA] flex items-center justify-between">
             <span className="text-[10.5px] font-mono-code text-[#616161]">

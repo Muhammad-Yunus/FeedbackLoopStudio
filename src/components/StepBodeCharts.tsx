@@ -579,7 +579,28 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
   const hovered = hoverIdx !== null ? bodeData[hoverIdx] : null;
   const hasRealGainCrossover = gainCrossoverFreq > 0 && Number.isFinite(phaseMarginDeg);
   const gcX = hasRealGainCrossover ? mapX(gainCrossoverFreq) : 0;
-  const gcPhY = hasRealGainCrossover ? mapPhY(-180 + phaseMarginDeg) : 0;
+  let gcActualPhaseDeg = hasRealGainCrossover ? -180 + phaseMarginDeg : 0;
+  if (hasRealGainCrossover && bodeData.length >= 2) {
+    for (let i = 1; i < bodeData.length; i++) {
+      const a = bodeData[i - 1];
+      const b = bodeData[i];
+      if (
+        (a.omega <= gainCrossoverFreq && b.omega >= gainCrossoverFreq) ||
+        (a.omega >= gainCrossoverFreq && b.omega <= gainCrossoverFreq)
+      ) {
+        const span = Math.max(1e-9, Math.abs(b.omega - a.omega));
+        const frac = Math.abs(gainCrossoverFreq - a.omega) / span;
+        gcActualPhaseDeg = a.phaseDeg + frac * (b.phaseDeg - a.phaseDeg);
+        break;
+      }
+    }
+  }
+  const gcWrapCycles = hasRealGainCrossover
+    ? Math.round((-180 - (gcActualPhaseDeg - phaseMarginDeg)) / 360)
+    : 0;
+  const gcRef180Deg = -180 - 360 * gcWrapCycles;
+  const gcPhY = hasRealGainCrossover ? mapPhY(gcActualPhaseDeg) : 0;
+  const gcRefY = hasRealGainCrossover ? mapPhY(gcRef180Deg) : 0;
 
   return (
     <div className="w-full">
@@ -716,7 +737,7 @@ export const BodePlotChart: React.FC<BodePlotProps> = ({
                 x1={gcX}
                 y1={mapMagY(0)}
                 x2={gcX}
-                y2={mapPhY(-180)}
+                y2={Math.max(padT, Math.min(padT + plotH, gcRefY))}
                 stroke="#0078D4"
                 strokeWidth="0.85"
                 strokeDasharray="2.5 2.5"

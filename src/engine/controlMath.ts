@@ -4,6 +4,7 @@ import type {
   DiagramBlock,
   RootLocusBranch,
   RootLocusData,
+  StepPoint,
 } from '../types/control';
 
 export function polyAdd(a: number[], b: number[]): number[] {
@@ -1856,10 +1857,138 @@ int main(void) {
 export function parsePolyInput(str: string, fallback: number[]): number[] {
   const parts = str
     .split(',')
-    .map((s) => Number(s.trim()))
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .map((s) => Number(s))
     .filter((n) => Number.isFinite(n));
   if (parts.length === 0 || parts.every((v) => Math.abs(v) < 1e-12)) {
     return fallback;
   }
   return trimLeadingZeros(parts);
+}
+
+export interface PhaseTrajectoryResult {
+  points: Array<{ t: number; x: number; dx: number }>;
+  xMin: number;
+  xMax: number;
+  dxMin: number;
+  dxMax: number;
+  finalRadius: number;
+}
+
+export function computePhaseTrajectory(
+  signal: number[],
+  stepData: StepPoint[]
+): PhaseTrajectoryResult {
+  const n = Math.min(signal.length, stepData.length);
+  if (n < 2) {
+    return {
+      points: [],
+      xMin: -1,
+      xMax: 1,
+      dxMin: -1,
+      dxMax: 1,
+      finalRadius: 0,
+    };
+  }
+  const points: Array<{ t: number; x: number; dx: number }> = [];
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  let dxMin = Infinity;
+  let dxMax = -Infinity;
+
+  for (let i = 0; i < n; i++) {
+    const t = stepData[i].t;
+    const x = Number.isFinite(signal[i]) ? signal[i] : 0;
+    let dx = 0;
+    if (i === 0) {
+      const dt = Math.max(1e-5, stepData[1].t - stepData[0].t);
+      dx = (signal[1] - signal[0]) / dt;
+    } else if (i === n - 1) {
+      const dt = Math.max(1e-5, stepData[n - 1].t - stepData[n - 2].t);
+      dx = (signal[n - 1] - signal[n - 2]) / dt;
+    } else {
+      const dt = Math.max(1e-5, stepData[i + 1].t - stepData[i - 1].t);
+      dx = (signal[i + 1] - signal[i - 1]) / dt;
+    }
+    const safeDx = Number.isFinite(dx) ? Math.max(-1e4, Math.min(1e4, dx)) : 0;
+    points.push({ t, x, dx: safeDx });
+    if (x < xMin) xMin = x;
+    if (x > xMax) xMax = x;
+    if (safeDx < dxMin) dxMin = safeDx;
+    if (safeDx > dxMax) dxMax = safeDx;
+  }
+
+  const last = points[points.length - 1];
+  const finalRadius = last ? Math.hypot(last.x, last.dx) : 0;
+  return {
+    points,
+    xMin: Number.isFinite(xMin) ? xMin : -1,
+    xMax: Number.isFinite(xMax) ? xMax : 1,
+    dxMin: Number.isFinite(dxMin) ? dxMin : -1,
+    dxMax: Number.isFinite(dxMax) ? dxMax : 1,
+    finalRadius,
+  };
+}
+
+export interface SignalProbeStats {
+  min: number;
+  max: number;
+  peakToPeak: number;
+  mean: number;
+  rms: number;
+  finalVal: number;
+  dominantFreqHz: number;
+}
+
+export function computeSignalProbeStats(
+  signal: number[],
+  stepData: StepPoint[]
+): SignalProbeStats | null {
+  const n = Math.min(signal.length, stepData.length);
+  if (n < 2) return null;
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < n; i++) {
+    const v = Number.isFinite(signal[i]) ? signal[i] : 0;
+    if (v < min) min = v;
+    if (v > max) max = v;
+    sum += v;
+    sumSq += v * v;
+  }
+  const mean = sum / n;
+  const rms = Math.sqrt(sumSq / n);
+  const peakToPeak = max - min;
+  let dominantFreqHz = 0;
+  if (peakToPeak > 1e-3) {
+    let crossings = 0;
+    let firstT = -1;
+    let lastT = -1;
+    const deadband = 0.02 * peakToPeak;
+    let prevSign = 0;
+    for (let i = 0; i < n; i++) {
+      const dev = signal[i] - mean;
+      const sign = dev > deadband ? 1 : dev < -deadband ? -1 : 0;
+      if (sign !== 0 && prevSign !== 0 && sign !== prevSign) {
+        crossings++;
+        if (firstT < 0) firstT = stepData[i].t;
+        lastT = stepData[i].t;
+      }
+      if (sign !== 0) prevSign = sign;
+    }
+    if (crossings >= 2 && lastT > firstT) {
+      dominantFreqHz = ((crossings - 1) * 0.5) / (lastT - firstT);
+    }
+  }
+  return {
+    min,
+    max,
+    peakToPeak,
+    mean,
+    rms,
+    finalVal: signal[n - 1] ?? 0,
+    dominantFreqHz,
+  };
 }

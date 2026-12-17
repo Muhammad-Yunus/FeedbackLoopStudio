@@ -114,6 +114,30 @@ const PID_TUNABLE_KINDS = new Set([
   'lqr',
 ]);
 
+function resolveUiControllerGains(
+  blk: DiagramBlock | undefined,
+  effective: { kp: number; ki: number; kd: number }
+): { kp: number; ki: number; kd: number } {
+  if (!blk) return effective;
+  if (blk.kind === 'pi_controller') {
+    return { kp: blk.params.kp ?? 2.5, ki: blk.params.ki ?? 1.8, kd: 0 };
+  }
+  if (blk.kind === 'pd_controller') {
+    return { kp: blk.params.kp ?? 4.0, ki: 0, kd: blk.params.kd ?? 1.2 };
+  }
+  if (blk.kind === 'smith_predictor') {
+    return { kp: blk.params.kp ?? 2.8, ki: blk.params.ki ?? 2.0, kd: blk.params.kd ?? 0.0 };
+  }
+  if (blk.kind === 'lqr') {
+    return {
+      kp: blk.params.kp ?? effective.kp,
+      ki: blk.params.ki ?? effective.ki,
+      kd: blk.params.kd ?? effective.kd,
+    };
+  }
+  return { kp: blk.params.kp ?? 4.5, ki: blk.params.ki ?? 2.1, kd: blk.params.kd ?? 0.8 };
+}
+
 function cloneBlocks(blocks: DiagramBlock[]): DiagramBlock[] {
   return blocks.map((b) => ({
     ...b,
@@ -130,6 +154,166 @@ function cloneBlocks(blocks: DiagramBlock[]): DiagramBlock[] {
 
 function cloneWires(wires: DiagramWire[]): DiagramWire[] {
   return wires.map((w) => ({ ...w }));
+}
+
+const VALID_SOLVERS = new Set<SolverMethod>(['RK45', 'RK4', 'Tustin', 'Euler']);
+const CATALOG_MAP = new Map<BlockKind, BlockCatalogItem>(
+  BLOCK_CATALOG.map((item) => [item.kind, item])
+);
+
+function sanitizeImportedProject(raw: unknown): {
+  ok: true;
+  blocks: DiagramBlock[];
+  wires: DiagramWire[];
+  skippedBlocks: number;
+  skippedWires: number;
+  solver?: SolverMethod;
+  simTime?: number;
+  projectFilename?: string;
+} | {
+  ok: false;
+  reason: string;
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'Root JSON must be an object.' };
+  }
+  const parsed = raw as Record<string, unknown>;
+  if (!Array.isArray(parsed.blocks) || !Array.isArray(parsed.wires)) {
+    return { ok: false, reason: 'Missing blocks[] or wires[] arrays.' };
+  }
+
+  const sanitizedBlocks: DiagramBlock[] = [];
+  const seenIds = new Set<string>();
+  let skippedBlocks = 0;
+
+  for (const item of parsed.blocks) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skippedBlocks++;
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const kind = obj.kind as BlockKind;
+    const cat = CATALOG_MAP.get(kind);
+    if (!rawId || seenIds.has(rawId) || !cat) {
+      skippedBlocks++;
+      continue;
+    }
+    seenIds.add(rawId);
+    const isCircle = kind === 'summing_point';
+    const x = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : 160;
+    const y = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 160;
+    const width =
+      typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width >= 24
+        ? obj.width
+        : isCircle
+          ? 36
+          : 132;
+    const height =
+      typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height >= 24
+        ? obj.height
+        : isCircle
+          ? 36
+          : 64;
+    const title =
+      typeof obj.title === 'string' && obj.title.trim().length > 0
+        ? obj.title.trim().slice(0, 48)
+        : cat.defaultTitle;
+
+    sanitizedBlocks.push({
+      id: rawId,
+      kind,
+      title,
+      x,
+      y,
+      width,
+      height,
+      hasInPort: !SOURCE_KINDS.has(kind),
+      hasOutPort: !SINK_KINDS.has(kind),
+      hasMinusPort: isCircle,
+      params: sanitizeBlockParams(
+        kind,
+        obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+          ? (obj.params as Record<string, unknown>)
+          : undefined,
+        cat.defaultParams
+      ),
+    });
+  }
+
+  if (parsed.blocks.length > 0 && sanitizedBlocks.length === 0) {
+    return { ok: false, reason: 'No recognized control blocks found in file.' };
+  }
+
+  const blockMap = new Map(sanitizedBlocks.map((b) => [b.id, b]));
+  const sanitizedWires: DiagramWire[] = [];
+  const seenWireIds = new Set<string>();
+  let skippedWires = 0;
+
+  for (let idx = 0; idx < parsed.wires.length; idx++) {
+    const item = parsed.wires[idx];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skippedWires++;
+      continue;
+    }
+    const w = item as Record<string, unknown>;
+    const fromBlockId = typeof w.fromBlockId === 'string' ? w.fromBlockId.trim() : '';
+    const toBlockId = typeof w.toBlockId === 'string' ? w.toBlockId.trim() : '';
+    const fromB = blockMap.get(fromBlockId);
+    const toB = blockMap.get(toBlockId);
+    if (!fromB || !toB || fromBlockId === toBlockId || !fromB.hasOutPort || !toB.hasInPort) {
+      skippedWires++;
+      continue;
+    }
+    let wireId = typeof w.id === 'string' && w.id.trim() ? w.id.trim() : `w-${idx + 1}`;
+    if (seenWireIds.has(wireId)) {
+      wireId = `${wireId}-${idx + 1}`;
+    }
+    seenWireIds.add(wireId);
+    const toPort = toB.kind === 'summing_point' && w.toPort === 'minus' ? 'minus' : 'in';
+    const bp =
+      w.branchPoint &&
+      typeof w.branchPoint === 'object' &&
+      !Array.isArray(w.branchPoint) &&
+      typeof (w.branchPoint as Record<string, unknown>).x === 'number' &&
+      typeof (w.branchPoint as Record<string, unknown>).y === 'number' &&
+      Number.isFinite((w.branchPoint as Record<string, unknown>).x) &&
+      Number.isFinite((w.branchPoint as Record<string, unknown>).y)
+        ? {
+            x: (w.branchPoint as { x: number; y: number }).x,
+            y: (w.branchPoint as { x: number; y: number }).y,
+          }
+        : undefined;
+
+    sanitizedWires.push({
+      id: wireId,
+      fromBlockId,
+      fromPort: 'out',
+      toBlockId,
+      toPort,
+      label: typeof w.label === 'string' ? w.label.slice(0, 24) : undefined,
+      branchPoint: bp,
+    });
+  }
+
+  return {
+    ok: true,
+    blocks: sanitizedBlocks,
+    wires: sanitizedWires,
+    skippedBlocks,
+    skippedWires,
+    solver: VALID_SOLVERS.has(parsed.solver as SolverMethod)
+      ? (parsed.solver as SolverMethod)
+      : undefined,
+    simTime:
+      typeof parsed.simTime === 'number' && Number.isFinite(parsed.simTime)
+        ? Math.max(1, Math.min(20, parsed.simTime))
+        : undefined,
+    projectFilename:
+      typeof parsed.projectFilename === 'string' && parsed.projectFilename.trim()
+        ? parsed.projectFilename.trim().slice(0, 64)
+        : undefined,
+  };
 }
 
 const VALID_SOLVERS = new Set<SolverMethod>(['RK45', 'RK4', 'Tustin', 'Euler']);
@@ -459,6 +643,7 @@ export default function App() {
   const aiApiHistoryRef = useRef<GeminiContent[]>([]);
   const diagramMutationEpochRef = useRef<number>(0);
   const nextIdSeqRef = useRef<number>(1);
+  const nextIdSeqRef = useRef<number>(1);
   const sendHilRef = useRef<
     ((runEnable: boolean, resetIntegrator?: boolean, overrideGains?: { kp: number; ki: number; kd: number }) => Promise<void>) | null
   >(null);
@@ -524,23 +709,56 @@ export default function App() {
       if (selected && PID_TUNABLE_KINDS.has(selected.kind)) return selected;
     }
     const primaryId = analysis.compiled.controllerBlockId;
-    return (
-      (primaryId ? blocks.find((b) => b.id === primaryId) : undefined) ??
-      blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))
-    );
+    const primaryIfTunable = primaryId
+      ? blocks.find((b) => b.id === primaryId && PID_TUNABLE_KINDS.has(b.kind))
+      : undefined;
+    return primaryIfTunable ?? blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
   }, [blocks, selectedBlockId, analysis.compiled.controllerBlockId]);
 
   const primaryControllerBlock = useMemo(() => {
     const primaryId = analysis.compiled.controllerBlockId;
-    return (
-      (primaryId ? blocks.find((b) => b.id === primaryId) : undefined) ??
-      blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))
-    );
+    const primaryIfTunable = primaryId
+      ? blocks.find((b) => b.id === primaryId && PID_TUNABLE_KINDS.has(b.kind))
+      : undefined;
+    return primaryIfTunable ?? blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
   }, [blocks, analysis.compiled.controllerBlockId]);
 
-  const kp = activeControllerBlock?.params.kp ?? analysis.compiled.effectiveKp;
-  const ki = activeControllerBlock?.params.ki ?? analysis.compiled.effectiveKi;
-  const kd = activeControllerBlock?.params.kd ?? analysis.compiled.effectiveKd;
+  const { kp, ki, kd } = resolveUiControllerGains(activeControllerBlock, {
+    kp: analysis.compiled.effectiveKp,
+    ki: analysis.compiled.effectiveKi,
+    kd: analysis.compiled.effectiveKd,
+  });
+
+  const copilotCapabilities = useMemo(() => {
+    if (!activeControllerBlock) {
+      return {
+        hasTarget: false,
+        allowKp: false,
+        allowKi: false,
+        allowKd: false,
+        inactiveReason:
+          'This loop uses Lead-Lag / SMC / Bang-Bang or plant-only dynamics — select a block on canvas to edit its parameters.',
+      };
+    }
+    if (activeControllerBlock.kind === 'lqr') {
+      return {
+        hasTarget: true,
+        allowKp: false,
+        allowKi: false,
+        allowKd: false,
+        inactiveReason:
+          'LQR uses CARE weighting matrices (Q, R) — select the LQR block on canvas to tune Q and R.',
+      };
+    }
+    return {
+      hasTarget: true,
+      allowKp: true,
+      allowKi: activeControllerBlock.kind !== 'pd_controller',
+      allowKd: activeControllerBlock.kind !== 'pi_controller',
+      inactiveReason: undefined,
+    };
+  }, [activeControllerBlock]);
+
   const plantNum = analysis.compiled.effectivePlantNum;
   const plantDen = analysis.compiled.effectivePlantDen;
 
@@ -596,14 +814,18 @@ export default function App() {
         };
       });
 
-    const fwKp = primaryControllerBlock?.params.kp ?? analysis.compiled.effectiveKp;
-    const fwKi = primaryControllerBlock?.params.ki ?? analysis.compiled.effectiveKi;
-    const fwKd = primaryControllerBlock?.params.kd ?? analysis.compiled.effectiveKd;
+    const fwGains = primaryControllerBlock
+      ? resolveUiControllerGains(primaryControllerBlock, {
+          kp: analysis.compiled.effectiveKp,
+          ki: analysis.compiled.effectiveKi,
+          kd: analysis.compiled.effectiveKd,
+        })
+      : { kp: 1.0, ki: 0.0, kd: 0.0 };
 
     return generateStm32CppCode({
-      kp: fwKp,
-      ki: fwKi,
-      kd: fwKd,
+      kp: fwGains.kp,
+      ki: fwGains.ki,
+      kd: fwGains.kd,
       ts,
       baudRate,
       uMin: satBlk?.params.satMin ?? -12.0,
@@ -1170,14 +1392,19 @@ export default function App() {
               setBlocks(workingBlocks);
               const primaryCtrl =
                 (workingAnalysis.compiled.controllerBlockId
-                  ? workingBlocks.find((b) => b.id === workingAnalysis.compiled.controllerBlockId)
+                  ? workingBlocks.find(
+                      (b) =>
+                        b.id === workingAnalysis.compiled.controllerBlockId &&
+                        PID_TUNABLE_KINDS.has(b.kind)
+                    )
                   : undefined) ?? workingBlocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
               if (primaryCtrl && updatedIds.includes(primaryCtrl.id) && sendHilRef.current) {
-                void sendHilRef.current(true, false, {
-                  kp: primaryCtrl.params.kp ?? workingAnalysis.compiled.effectiveKp,
-                  ki: primaryCtrl.params.ki ?? workingAnalysis.compiled.effectiveKi,
-                  kd: primaryCtrl.params.kd ?? workingAnalysis.compiled.effectiveKd,
+                const hilGains = resolveUiControllerGains(primaryCtrl, {
+                  kp: workingAnalysis.compiled.effectiveKp,
+                  ki: workingAnalysis.compiled.effectiveKi,
+                  kd: workingAnalysis.compiled.effectiveKd,
                 });
+                void sendHilRef.current(true, false, hilGains);
               }
               appendLog('AI', `AI updated block parameters on [${updatedIds.join(', ') || 'none'}].`);
 
@@ -1359,24 +1586,25 @@ export default function App() {
                   workingSolver,
                   args.autoTuneRule as TuningMethod
                 );
-                const targetTuneId =
-                  workingAnalysis.compiled.controllerBlockId ??
-                  workingBlocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
-                workingBlocks = workingBlocks.map((blk) =>
-                  blk.id === targetTuneId
-                    ? {
-                        ...blk,
-                        params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
-                      }
-                    : blk
-                );
-                setBlocks(workingBlocks);
-                if (sendHilRef.current) {
-                  void sendHilRef.current(true, false, {
+                if (tuned.targetBlockId) {
+                  const patch = tuned.updatedParams ?? {
                     kp: tuned.kp,
                     ki: tuned.ki,
                     kd: tuned.kd,
-                  });
+                  };
+                  workingBlocks = workingBlocks.map((blk) =>
+                    blk.id === tuned.targetBlockId
+                      ? { ...blk, params: { ...blk.params, ...patch } }
+                      : blk
+                  );
+                  setBlocks(workingBlocks);
+                  if (sendHilRef.current) {
+                    void sendHilRef.current(true, false, {
+                      kp: tuned.kp,
+                      ki: tuned.ki,
+                      kd: tuned.kd,
+                    });
+                  }
                 }
               }
 
@@ -1583,11 +1811,16 @@ export default function App() {
   const targetControllerId = activeControllerBlock?.id ?? null;
   const updatePidGain = useCallback(
     (field: 'kp' | 'ki' | 'kd', value: number) => {
-      diagramMutationEpochRef.current += 1;
-      setAiCustomSummary(null);
       setBlocks((prev) => {
         const targetId =
           targetControllerId ?? prev.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
+        if (!targetId) return prev;
+        const targetBlk = prev.find((b) => b.id === targetId);
+        if (!targetBlk || targetBlk.kind === 'lqr') return prev;
+        if (targetBlk.kind === 'pi_controller' && field === 'kd') return prev;
+        if (targetBlk.kind === 'pd_controller' && field === 'ki') return prev;
+        diagramMutationEpochRef.current += 1;
+        setAiCustomSummary(null);
         return prev.map((blk) =>
           blk.id === targetId
             ? { ...blk, params: { ...blk.params, [field]: value } }
@@ -1688,25 +1921,24 @@ export default function App() {
     pushSnapshot();
     setAiCustomSummary(null);
     const tuned = tuneWithRule(blocks, wires, solver, method);
-    const tuneTargetId =
-      analysis.compiled.controllerBlockId ??
-      activeControllerBlock?.id ??
-      blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
-    setBlocks((prev) =>
-      prev.map((blk) =>
-        blk.id === tuneTargetId
-          ? {
-              ...blk,
-              params: { ...blk.params, kp: tuned.kp, ki: tuned.ki, kd: tuned.kd },
-            }
-          : blk
-      )
-    );
+    if (tuned.targetBlockId) {
+      const patch = tuned.updatedParams ?? { kp: tuned.kp, ki: tuned.ki, kd: tuned.kd };
+      setBlocks((prev) =>
+        prev.map((blk) =>
+          blk.id === tuned.targetBlockId
+            ? {
+                ...blk,
+                params: { ...blk.params, ...patch },
+              }
+            : blk
+        )
+      );
+    }
     appendLog(
       'AI',
       `${tuned.summary}: Kp=${tuned.kp.toFixed(2)}, Ki=${tuned.ki.toFixed(2)}, Kd=${tuned.kd.toFixed(2)} | OS=${tuned.metrics.overshootPct.toFixed(1)}%, Ts=${tuned.metrics.settlingTime.toFixed(2)}s, PM=${formatPhaseMargin(tuned.metrics.phaseMarginDeg)}`
     );
-    if (hilMode === 'physical') {
+    if (hilMode === 'physical' && tuned.targetBlockId) {
       void sendHilCommandToHardware(true, false, {
         kp: tuned.kp,
         ki: tuned.ki,
@@ -1725,6 +1957,10 @@ export default function App() {
       const pct = Math.min(100, Math.round((tick / totalTicks) * 100));
       setSimProgressPct(pct);
 
+      if (analysis.stepData.length === 0) {
+        setIsSimulating(false);
+        return;
+      }
       if (analysis.stepData.length === 0) {
         setIsSimulating(false);
         return;
@@ -2234,6 +2470,9 @@ export default function App() {
                 appendLog('INFO', `Downloaded canvas design system image (${projectFilename}).`);
               }
             }}
+            phaseMarginDeg={analysis.phaseMarginDeg}
+            gainMarginDb={analysis.gainMarginDb}
+            gainCrossoverFreq={analysis.gainCrossoverFreq}
           />
 
           <BottomDockPanel
@@ -2271,8 +2510,9 @@ export default function App() {
           targetControllerLabel={
             activeControllerBlock
               ? `${activeControllerBlock.title} (${activeControllerBlock.id})`
-              : undefined
+              : 'Non-PID Compensator'
           }
+          copilotCapabilities={copilotCapabilities}
           simTime={simTime}
           kp={kp}
           ki={ki}
@@ -2331,6 +2571,7 @@ export default function App() {
         open={nyquistOpen}
         onClose={() => setNyquistOpen(false)}
         analysis={analysis}
+        blocks={blocks}
         kp={kp}
         ki={ki}
         kd={kd}

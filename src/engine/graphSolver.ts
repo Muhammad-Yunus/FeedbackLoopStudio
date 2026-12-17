@@ -5,6 +5,7 @@ import {
   complexMul,
   complexSub,
   computeFrequencyResponse,
+  discretizeBiquadTustin,
   discretizePidTustin,
   extractBodeAndMargins,
   findPolyRoots,
@@ -240,6 +241,9 @@ function resolveControllerGains(
   if (block.kind === 'pd_controller') {
     return { kp: p.kp ?? 4.0, ki: 0, kd: p.kd ?? 1.2 };
   }
+  if (block.kind === 'smith_predictor') {
+    return { kp: p.kp ?? 2.8, ki: p.ki ?? 2.0, kd: p.kd ?? 0.0 };
+  }
   if (block.kind === 'lqr') {
     if (p.kp !== undefined && p.ki !== undefined && p.kd !== undefined) {
       return { kp: p.kp, ki: p.ki, kd: p.kd };
@@ -257,6 +261,15 @@ function resolveControllerGains(
       ki: p.ki ?? care.ki,
       kd: p.kd ?? care.kd,
     };
+  }
+  if (block.kind === 'lead_lag') {
+    return { kp: p.gain ?? 1.0, ki: 0, kd: 0 };
+  }
+  if (block.kind === 'sliding_mode') {
+    return { kp: p.gain ?? 6.5, ki: 0, kd: 0 };
+  }
+  if (block.kind === 'bang_bang') {
+    return { kp: 0, ki: 0, kd: 0 };
   }
   return { kp: p.kp ?? 4.5, ki: p.ki ?? 2.1, kd: p.kd ?? 0.8 };
 }
@@ -1388,6 +1401,11 @@ function reduceMultiLoopSymbolic(
   };
 }
 
+interface GraphAnalysisOptions {
+  skipFreq?: boolean;
+  dtOverride?: number;
+}
+
 /**
  * Compile block diagram graph (single-loop, cascade multi-loop, feedforward, disturbance)
  * and execute real hybrid ODE simulation + Bode/Nyquist/Poles analysis.
@@ -1397,7 +1415,8 @@ export function analyzeDiagramGraph(
   wires: DiagramWire[],
   simTime: number,
   solver: SolverMethod,
-  disturbance?: DisturbanceConfig
+  disturbance?: DisturbanceConfig,
+  options?: GraphAnalysisOptions
 ): StabilityAnalysis {
   const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -1644,7 +1663,9 @@ export function analyzeDiagramGraph(
   }
 
   // 5. General Topological Signal-Flow Time-Domain Hybrid ODE Solver
-  const dt = solver === 'RK45' ? 0.00025 : solver === 'Tustin' ? 0.0005 : solver === 'RK4' ? 0.0005 : 0.0005;
+  const dt =
+    options?.dtOverride ??
+    (solver === 'RK45' ? 0.00025 : solver === 'Tustin' ? 0.0005 : solver === 'RK4' ? 0.0005 : 0.0005);
   const totalT = Math.max(2.5, simTime);
   const steps = Math.min(20000, Math.round(totalT / dt));
   const actualDt = totalT / steps;
@@ -2050,8 +2071,15 @@ export function analyzeDiagramGraph(
   const steadyStateError = Math.abs(finalR - finalY);
 
   // 7. Frequency Response & Poles
-  const freqRes =
-    isMultiLoop && sumBlock
+  const freqRes = options?.skipFreq
+    ? {
+        bodeData: [] as StabilityAnalysis['bodeData'],
+        gainMarginDb: Infinity,
+        phaseMarginDeg: Infinity,
+        gainCrossoverFreq: 0,
+        phaseCrossoverFreq: 0,
+      }
+    : isMultiLoop && sumBlock
       ? computeMultiLoopFrequencyResponse(
           blocks,
           wires,
@@ -2064,7 +2092,7 @@ export function analyzeDiagramGraph(
       : computeFrequencyResponse(openLoopNum, openLoopDen);
 
   const closedLoopPoles = findPolyRoots(closedLoopDen);
-  const closedLoopZeros = findPolyRoots(closedLoopNum);
+  const closedLoopZeros = options?.skipFreq ? [] : findPolyRoots(closedLoopNum);
   const maxRefMag = Math.max(1, ...stepData.map((pt) => Math.abs(pt.r)));
   const divergedInTime = stepData.some(
     (pt) => !Number.isFinite(pt.y) || (Math.abs(pt.y) >= 99.9 && maxRefMag < 25)
@@ -2073,7 +2101,7 @@ export function analyzeDiagramGraph(
 
   let dampingRatio = 1.0;
   let naturalFreq = 0;
-  if (closedLoopPoles.length > 0) {
+  if (!options?.skipFreq && closedLoopPoles.length > 0) {
     // Dominant closed-loop pole is rightmost (max real part, tie-break smallest |im|)
     const sortedPoles = [...closedLoopPoles].sort((a, b) => {
       if (Math.abs(b.re - a.re) > 1e-4) return b.re - a.re;
@@ -2092,7 +2120,16 @@ export function analyzeDiagramGraph(
   const kd = ctrlGains.kd;
   const ctrlTs =
     pidBlock?.kind === 'digital_pid' ? Math.max(0.0005, pidBlock.params.sampleTime ?? 0.02) : 0.001;
-  const discrete = discretizePidTustin(kp, ki, kd, ctrlTs);
+  const discrete =
+    pidBlock?.kind === 'lead_lag'
+      ? (() => {
+          const llTf = getBlockTransferFunction(pidBlock);
+          const bq = discretizeBiquadTustin(llTf.num, llTf.den, ctrlTs);
+          return Math.abs(bq.b2) < 1e-9 && Math.abs(bq.a2) < 1e-9
+            ? { num: [bq.b0, bq.b1], den: [1, bq.a1] }
+            : { num: [bq.b0, bq.b1, bq.b2], den: [1, bq.a1, bq.a2] };
+        })()
+      : discretizePidTustin(kp, ki, kd, ctrlTs);
 
   const tEnd = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -2330,13 +2367,128 @@ export function tuneWithRule(
   wires: DiagramWire[],
   solver: SolverMethod,
   method: TuningMethod = 'optimizer'
-): { kp: number; ki: number; kd: number; method: TuningMethod; summary: string; metrics: StabilityAnalysis } {
+): {
+  kp: number;
+  ki: number;
+  kd: number;
+  method: TuningMethod;
+  summary: string;
+  metrics: StabilityAnalysis;
+  targetBlockId: string | null;
+  updatedParams?: Partial<DiagramBlock['params']>;
+} {
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   const round2 = (v: number) => Number(v.toFixed(2));
-  const baseForTarget = analyzeDiagramGraph(blocks, wires, 2.0, solver);
-  const targetCtrlId =
-    baseForTarget.compiled.controllerBlockId ??
-    blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind))?.id;
+  const baseForTarget = analyzeDiagramGraph(blocks, wires, 2.5, 'RK4', undefined, { dtOverride: 0.004 });
+
+  const compiledCtrlId = baseForTarget.compiled.controllerBlockId;
+  const pidTarget =
+    (compiledCtrlId
+      ? blocks.find((b) => b.id === compiledCtrlId && PID_TUNABLE_KINDS.has(b.kind))
+      : undefined) ?? blocks.find((b) => PID_TUNABLE_KINDS.has(b.kind));
+
+  // If loop uses LQR or Lead-Lag instead of PID/PI/PD, synthesize those exact parameters cleanly
+  if (!pidTarget) {
+    const lqrTarget = blocks.find((b) => b.kind === 'lqr');
+    if (lqrTarget) {
+      const plantBlk =
+        blocks.find((b) => b.id === baseForTarget.compiled.plantBlockId) ??
+        blocks.find((b) => PLANT_KINDS.has(b.kind));
+      const plantTf = plantBlk ? getBlockTransferFunction(plantBlk) : { num: [1], den: [1, 2, 4] };
+      const q = Math.max(12, lqrTarget.params.lqrQ ?? 12);
+      const r = Math.max(0.05, lqrTarget.params.lqrR ?? 1);
+      const care = solveLqrServoGains(plantTf.num, plantTf.den, q, r);
+      const tunedGains = {
+        kp: round2(care.kp),
+        ki: round2(care.ki),
+        kd: round2(care.kd),
+      };
+      const tunedBlocks = blocks.map((b) =>
+        b.id === lqrTarget.id ? { ...b, params: { ...b.params, ...tunedGains } } : b
+      );
+      const metrics = analyzeDiagramGraph(tunedBlocks, wires, 5.0, solver);
+      return {
+        ...tunedGains,
+        method,
+        summary: `CARE LQR Optimal Servo Synthesis (Q=${q.toFixed(1)}, R=${r.toFixed(2)})`,
+        metrics,
+        targetBlockId: lqrTarget.id,
+        updatedParams: tunedGains,
+      };
+    }
+
+    const leadLagTarget = blocks.find((b) => b.kind === 'lead_lag');
+    if (leadLagTarget) {
+      const neutralBlocks = blocks.map((b) =>
+        b.id === leadLagTarget.id
+          ? { ...b, params: { ...b.params, gain: 1.0, zero: 1.0, pole: 1.0 } }
+          : b
+      );
+      const uncomp = analyzeDiagramGraph(neutralBlocks, wires, 2.5, 'RK4', undefined, {
+        dtOverride: 0.004,
+      });
+      const curPm = Number.isFinite(uncomp.phaseMarginDeg) ? uncomp.phaseMarginDeg : 30;
+      const targetPm = 58;
+      const phiNeededDeg = clamp(targetPm - curPm + 8, 12, 62);
+      const phiRad = (phiNeededDeg * Math.PI) / 180;
+      const alpha = Math.max(0.06, (1 - Math.sin(phiRad)) / (1 + Math.sin(phiRad)));
+      const dbBoost = 10 * Math.log10(1 / alpha);
+
+      let omegaM = uncomp.gainCrossoverFreq > 0.1 ? uncomp.gainCrossoverFreq * 1.25 : 3.0;
+      for (let i = 1; i < uncomp.bodeData.length; i++) {
+        const a = uncomp.bodeData[i - 1];
+        const b = uncomp.bodeData[i];
+        if (a.magDb >= -dbBoost && b.magDb <= -dbBoost) {
+          const denom = Math.max(1e-6, Math.abs(a.magDb - b.magDb));
+          const frac = Math.abs(a.magDb + dbBoost) / denom;
+          omegaM = Math.pow(
+            10,
+            Math.log10(a.omega) + frac * (Math.log10(b.omega) - Math.log10(a.omega))
+          );
+          break;
+        }
+      }
+
+      const zero = Number((omegaM * Math.sqrt(alpha)).toFixed(2));
+      const pole = Number((omegaM / Math.sqrt(alpha)).toFixed(2));
+      const gain = Number((1 / Math.sqrt(alpha)).toFixed(2));
+      const tunedBlocks = blocks.map((b) =>
+        b.id === leadLagTarget.id ? { ...b, params: { ...b.params, gain, zero, pole } } : b
+      );
+      const metrics = analyzeDiagramGraph(tunedBlocks, wires, 5.0, solver);
+      return {
+        kp: gain,
+        ki: 0,
+        kd: 0,
+        method,
+        summary: `Lead Compensator Phase-Margin Auto-Tune (K=${gain}, z=${zero}, p=${pole})`,
+        metrics,
+        targetBlockId: leadLagTarget.id,
+        updatedParams: { gain, zero, pole },
+      };
+    }
+
+    const metrics = analyzeDiagramGraph(blocks, wires, 5.0, solver);
+    return {
+      kp: metrics.compiled.effectiveKp,
+      ki: metrics.compiled.effectiveKi,
+      kd: metrics.compiled.effectiveKd,
+      method,
+      summary: 'No PID/LQR/Lead-Lag tunable block in loop — parameters preserved',
+      metrics,
+      targetBlockId: null,
+    };
+  }
+
+  const targetCtrlId = pidTarget.id;
+  const isPiOnly = pidTarget.kind === 'pi_controller';
+  const isPdOnly = pidTarget.kind === 'pd_controller';
+
+  const constrainGains = (g: { kp: number; ki: number; kd: number }) => ({
+    kp: round2(clamp(g.kp, 0.2, 50.0)),
+    ki: isPdOnly ? 0 : round2(clamp(g.ki, 0.0, 40.0)),
+    kd: isPiOnly ? 0 : round2(clamp(g.kd, 0.0, 20.0)),
+  });
 
   const applyControllerGains = (
     srcBlocks: DiagramBlock[],
@@ -2364,19 +2516,19 @@ export function tuneWithRule(
         const currKp = Math.max(0.2, base.compiled.effectiveKp);
         const ku = currKp * Math.pow(10, base.gainMarginDb / 20);
         const tu = (2 * Math.PI) / base.phaseCrossoverFreq;
-        kp = 0.6 * ku;
-        const ti = 0.5 * tu;
-        const td = 0.125 * tu;
-        ki = kp / Math.max(0.05, ti);
-        kd = kp * td;
+        kp = isPiOnly ? 0.45 * ku : 0.6 * ku;
+        const ti = isPiOnly ? 0.8 * tu : 0.5 * tu;
+        const td = isPiOnly ? 0 : 0.125 * tu;
+        ki = isPdOnly ? 0 : kp / Math.max(0.05, ti);
+        kd = isPiOnly ? 0 : kp * td;
         summary = `Ziegler-Nichols Ultimate Cycle (Ku=${ku.toFixed(2)}, Tu=${tu.toFixed(2)}s)`;
       } else {
         // ZN Reaction Curve from FOPDT (K, tau, L)
-        kp = (1.2 * tau) / (kDc * deadL);
-        const ti = 2.0 * deadL;
-        const td = 0.5 * deadL;
-        ki = kp / ti;
-        kd = kp * td;
+        kp = isPiOnly ? (0.9 * tau) / (kDc * deadL) : (1.2 * tau) / (kDc * deadL);
+        const ti = isPiOnly ? 3.33 * deadL : 2.0 * deadL;
+        const td = isPiOnly ? 0 : 0.5 * deadL;
+        ki = isPdOnly ? 0 : kp / ti;
+        kd = isPiOnly ? 0 : kp * td;
         summary = `Ziegler-Nichols Reaction Curve (K=${kDc.toFixed(2)}, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
       }
     } else if (method === 'imc') {
@@ -2385,8 +2537,8 @@ export function tuneWithRule(
         const lambda = Math.max(0.35, 1.5 * deadL);
         kp = 1.0 / (kDc * (lambda + deadL));
         const ti = Math.max(1.2, 4.0 * (lambda + deadL));
-        ki = kp / ti;
-        kd = kp * Math.max(0.25, 0.5 * tau);
+        ki = isPdOnly ? 0 : kp / ti;
+        kd = isPiOnly ? 0 : kp * Math.max(0.25, 0.5 * tau);
         summary = `SIMC Integrating-Plant Tuning (λ=${lambda.toFixed(2)}s, τ=${tau.toFixed(2)}s)`;
       } else {
         // Skogestad / Internal Model Control (Lambda = max(0.35*tau, 1.0*L))
@@ -2394,8 +2546,8 @@ export function tuneWithRule(
         kp = (tau + 0.5 * deadL) / (kDc * (lambda + 0.5 * deadL));
         const ti = Math.min(tau + 0.5 * deadL, 4 * (lambda + deadL));
         const td = (tau * deadL) / (2 * tau + deadL);
-        ki = kp / Math.max(0.08, ti);
-        kd = kp * td;
+        ki = isPdOnly ? 0 : kp / Math.max(0.08, ti);
+        kd = isPiOnly ? 0 : kp * td;
         summary = `IMC / Lambda Tuning (λ=${lambda.toFixed(2)}s, τ=${tau.toFixed(2)}s, L=${deadL.toFixed(2)}s)`;
       }
     } else {
@@ -2404,16 +2556,13 @@ export function tuneWithRule(
       kp = (1 / (kDc * r)) * (4 / 3 + r / 4);
       const ti = deadL * ((32 + 6 * r) / (13 + 8 * r));
       const td = deadL * (4 / (11 + 2 * r));
-      ki = kp / Math.max(0.08, ti);
-      kd = kp * td;
+      ki = isPdOnly ? 0 : kp / Math.max(0.08, ti);
+      kd = isPiOnly ? 0 : kp * td;
       summary = `Cohen-Coon Tuning (R=L/τ=${r.toFixed(2)}, K=${kDc.toFixed(2)})`;
     }
 
-    kp = round2(clamp(kp, 0.2, 50.0));
-    ki = round2(clamp(ki, 0.0, 40.0));
-    kd = round2(clamp(kd, 0.0, 20.0));
-
-    const tunedBlocks = applyControllerGains(blocks, { kp, ki, kd });
+    const constrained = constrainGains({ kp, ki, kd });
+    const tunedBlocks = applyControllerGains(blocks, constrained);
     const metrics = analyzeDiagramGraph(tunedBlocks, wires, 5.0, solver);
     if (!metrics.isStable) {
       const fallback = tuneWithRule(blocks, wires, solver, 'optimizer');
@@ -2423,41 +2572,74 @@ export function tuneWithRule(
         summary: `${summary} → Optimizer stabilized`,
       };
     }
-    return { kp, ki, kd, method, summary, metrics };
+    return {
+      ...constrained,
+      method,
+      summary,
+      metrics,
+      targetBlockId: targetCtrlId,
+      updatedParams: constrained,
+    };
   }
 
-  // Default: Grid Auto-Tuner
-  let best = { kp: 5.5, ki: 2.8, kd: 2.2 };
-  let bestScore = Infinity;
+  // Default: Fast Graph-Aware Grid Auto-Tuner
+  const kpGrid = [0.5, 1.5, 3.5, 7.0, 12.5];
+  const kiGrid = isPdOnly ? [0] : [0.3, 1.5, 4.0, 8.0, 13.0];
+  const kdGrid = isPiOnly ? [0] : [0.2, 0.8, 1.8, 3.6];
 
-  const kpGrid = [2.0, 4.5, 7.5, 10.5, 14.0, 18.0];
-  const kiGrid = [0.5, 1.5, 3.5, 6.5, 9.5, 12.5, 16.0];
-  const kdGrid = [0.6, 1.4, 2.4, 3.5, 4.8];
+  const candidates: Array<{ gains: { kp: number; ki: number; kd: number }; quickScore: number }> = [];
+  let bestUnstableFallback: { gains: { kp: number; ki: number; kd: number }; score: number } | null = null;
 
   for (const kp of kpGrid) {
     for (const ki of kiGrid) {
       for (const kd of kdGrid) {
         const testBlocks = applyControllerGains(blocks, { kp, ki, kd });
-        const res = analyzeDiagramGraph(testBlocks, wires, 2.5, 'RK4');
-        if (!res.isStable) continue;
+        const res = analyzeDiagramGraph(testBlocks, wires, 2.5, 'RK4', undefined, {
+          skipFreq: true,
+          dtOverride: 0.008,
+        });
         const overshootPenalty = res.overshootPct > 4.5 ? (res.overshootPct - 4.5) * 10 : 0;
-        const pmPenalty = res.phaseMarginDeg < 55 ? (55 - res.phaseMarginDeg) * 2.5 : 0;
-        const score = res.settlingTime * 10 + res.steadyStateError * 25 + overshootPenalty + pmPenalty;
-        if (score < bestScore) {
-          bestScore = score;
-          best = { kp, ki, kd };
+        const quickScore = res.settlingTime * 10 + res.steadyStateError * 25 + overshootPenalty;
+        if (res.isStable) {
+          candidates.push({ gains: { kp, ki, kd }, quickScore });
+        } else if (Number.isFinite(quickScore) && (!bestUnstableFallback || quickScore < bestUnstableFallback.score)) {
+          bestUnstableFallback = { gains: { kp, ki, kd }, score: quickScore };
         }
       }
     }
   }
 
-  const finalBlocks = applyControllerGains(blocks, best);
+  candidates.sort((a, b) => a.quickScore - b.quickScore);
+  const topCandidates = candidates.slice(0, 4);
+
+  let best = topCandidates[0]?.gains ?? bestUnstableFallback?.gains ?? resolveControllerGains(pidTarget);
+  let bestFullScore = Infinity;
+
+  for (const cand of topCandidates) {
+    const testBlocks = applyControllerGains(blocks, cand.gains);
+    const res = analyzeDiagramGraph(testBlocks, wires, 3.0, 'RK4', undefined, {
+      dtOverride: 0.002,
+    });
+    if (!res.isStable) continue;
+    const overshootPenalty = res.overshootPct > 4.5 ? (res.overshootPct - 4.5) * 10 : 0;
+    const pmPenalty = res.phaseMarginDeg < 55 ? (55 - res.phaseMarginDeg) * 2.5 : 0;
+    const fullScore = res.settlingTime * 10 + res.steadyStateError * 25 + overshootPenalty + pmPenalty;
+    if (fullScore < bestFullScore) {
+      bestFullScore = fullScore;
+      best = cand.gains;
+    }
+  }
+
+  const finalGains = constrainGains(best);
+  const finalBlocks = applyControllerGains(blocks, finalGains);
   const metrics = analyzeDiagramGraph(finalBlocks, wires, 5.0, solver);
   return {
-    ...best,
+    ...finalGains,
     method: 'optimizer',
     summary: 'Graph-Aware Optimal Grid Search (OS <5%, PM >55°)',
     metrics,
+    targetBlockId: targetCtrlId,
+    updatedParams: finalGains,
   };
 }
 

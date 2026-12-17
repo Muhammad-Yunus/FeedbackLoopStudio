@@ -18,6 +18,13 @@ interface RightInspectorPanelProps {
   robustnessResult: RobustnessSweepResult | null;
   hardwareStepData?: StepPoint[] | null;
   targetControllerLabel?: string;
+  copilotCapabilities?: {
+    hasTarget: boolean;
+    allowKp: boolean;
+    allowKi: boolean;
+    allowKd: boolean;
+    inactiveReason?: string;
+  };
   simTime: number;
   kp: number;
   ki: number;
@@ -46,6 +53,7 @@ function SliderRow({
   min,
   max,
   step,
+  disabled = false,
   onChange,
 }: {
   label: string;
@@ -53,12 +61,14 @@ function SliderRow({
   min: number;
   max: number;
   step: number;
+  disabled?: boolean;
   onChange: (v: number) => void;
 }) {
-  const pct = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
+  const clamped = Math.min(max, Math.max(min, Number.isFinite(value) ? value : 0));
+  const pct = Math.max(0, Math.min(100, ((clamped - min) / (max - min)) * 100));
 
   return (
-    <div className="flex items-center gap-2">
+    <div className={`flex items-center gap-2 ${disabled ? 'opacity-50' : ''}`}>
       <span className="w-[22px] text-[12px] font-semibold text-[#242424] shrink-0">
         {label}
       </span>
@@ -67,26 +77,30 @@ function SliderRow({
         min={min}
         max={max}
         step={step}
-        value={Math.min(max, Math.max(min, value))}
+        value={clamped}
+        disabled={disabled}
         onChange={(e) => onChange(Number(e.target.value))}
         style={{
-          background: `linear-gradient(to right, #0078D4 0%, #0078D4 ${pct}%, #D1D1D1 ${pct}%, #D1D1D1 100%)`,
+          background: disabled
+            ? '#E0E0E0'
+            : `linear-gradient(to right, #0078D4 0%, #0078D4 ${pct}%, #D1D1D1 ${pct}%, #D1D1D1 100%)`,
         }}
-        className="fluent-slider flex-1 min-w-0"
+        className={`fluent-slider flex-1 min-w-0 ${disabled ? 'cursor-not-allowed' : ''}`}
       />
       <input
         type="number"
         step={step}
         min={min}
         max={max}
-        value={Number(value.toFixed(2))}
+        disabled={disabled}
+        value={Number(clamped.toFixed(2))}
         onChange={(e) => {
           const parsed = Number(e.target.value);
           if (Number.isFinite(parsed)) {
             onChange(Math.max(0, Math.min(max, parsed)));
           }
         }}
-        className="w-[50px] h-[24px] px-1.5 bg-white border border-[#D1D1D1] rounded-[4px] text-right font-mono-code text-[11.5px] text-[#242424] focus:outline-none focus:border-[#0078D4] shrink-0"
+        className="w-[50px] h-[24px] px-1.5 bg-white border border-[#D1D1D1] rounded-[4px] text-right font-mono-code text-[11.5px] text-[#242424] focus:outline-none focus:border-[#0078D4] disabled:bg-[#F3F3F3] disabled:cursor-not-allowed shrink-0"
       />
     </div>
   );
@@ -99,6 +113,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   robustnessResult,
   hardwareStepData = null,
   targetControllerLabel,
+  copilotCapabilities = { hasTarget: true, allowKp: true, allowKi: true, allowKd: true },
   simTime,
   kp,
   ki,
@@ -321,9 +336,38 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
           {/* 3 Interactive Fluent Sliders */}
           <div className="space-y-2 pt-0.5">
-            <SliderRow label="Kp:" value={kp} min={0} max={50} step={0.1} onChange={onChangeKp} />
-            <SliderRow label="Ki:" value={ki} min={0} max={40} step={0.1} onChange={onChangeKi} />
-            <SliderRow label="Kd:" value={kd} min={0} max={20} step={0.02} onChange={onChangeKd} />
+            <SliderRow
+              label="Kp:"
+              value={kp}
+              min={0}
+              max={50}
+              step={0.1}
+              disabled={!copilotCapabilities.allowKp}
+              onChange={onChangeKp}
+            />
+            <SliderRow
+              label="Ki:"
+              value={ki}
+              min={0}
+              max={40}
+              step={0.1}
+              disabled={!copilotCapabilities.allowKi}
+              onChange={onChangeKi}
+            />
+            <SliderRow
+              label="Kd:"
+              value={kd}
+              min={0}
+              max={20}
+              step={0.02}
+              disabled={!copilotCapabilities.allowKd}
+              onChange={onChangeKd}
+            />
+            {copilotCapabilities.inactiveReason && (
+              <div className="px-2 py-1 rounded-[4px] bg-[#F5F5F5] border border-[#E5E5E5] text-[10px] text-[#616161] leading-snug">
+                {copilotCapabilities.inactiveReason}
+              </div>
+            )}
           </div>
 
           {/* Action Buttons */}
@@ -331,7 +375,8 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             <button
               type="button"
               onClick={onApplyTuning}
-              className="h-[28px] px-3 rounded-[4px] bg-[#0078D4] hover:bg-[#106EBE] active:bg-[#005A9E] text-white text-[11.5px] font-semibold cursor-pointer whitespace-nowrap transition-colors"
+              disabled={!copilotCapabilities.allowKp && !copilotCapabilities.allowKi && !copilotCapabilities.allowKd}
+              className="h-[28px] px-3 rounded-[4px] bg-[#0078D4] hover:bg-[#106EBE] active:bg-[#005A9E] disabled:bg-[#C8C8C8] disabled:cursor-not-allowed text-white text-[11.5px] font-semibold cursor-pointer whitespace-nowrap transition-colors"
             >
               Apply Tuning
             </button>
