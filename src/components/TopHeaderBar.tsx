@@ -29,6 +29,7 @@ interface TopHeaderBarProps {
   onToggleAiAssistant: () => void;
   onAutoTune: (method: TuningMethod) => void;
   onDownloadCpp: () => void;
+  onDownloadPlatformIo?: () => void;
   onOpenCodegenTab: () => void;
   onOpenSettings: () => void;
 }
@@ -48,6 +49,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   onToggleAiAssistant,
   onAutoTune,
   onDownloadCpp,
+  onDownloadPlatformIo,
   onOpenCodegenTab,
   onOpenSettings,
 }) => {
@@ -323,6 +325,19 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                 <ArrowDownload16Regular className="w-4 h-4 text-[#0078D4]" />
                 <span>Download STM32 HAL (.cpp)</span>
               </button>
+              {onDownloadPlatformIo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportOpen(false);
+                    onDownloadPlatformIo();
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12px] text-[#242424] hover:bg-[#F3F3F3] flex items-center gap-2 cursor-pointer"
+                >
+                  <ArrowDownload16Regular className="w-4 h-4 text-[#107C10]" />
+                  <span>Download platformio.ini</span>
+                </button>
+              )}
               <div className="my-1 border-t border-[#E5E5E5]" />
               <button
                 type="button"

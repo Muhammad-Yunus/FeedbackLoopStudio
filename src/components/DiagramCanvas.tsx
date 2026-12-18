@@ -107,16 +107,6 @@ function parseFiniteInput(raw: string, min?: number, max?: number): number | nul
   return val;
 }
 
-function parseFiniteInput(raw: string, min?: number, max?: number): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === '-' || trimmed === '.' || trimmed === '-.') return null;
-  let val = Number(trimmed);
-  if (!Number.isFinite(val)) return null;
-  if (min !== undefined) val = Math.max(min, val);
-  if (max !== undefined) val = Math.min(max, val);
-  return val;
-}
-
 export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   blocks,
   wires,

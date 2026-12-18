@@ -1307,14 +1307,47 @@ function formatBiquadTable(comps: CppCompensatorSection[]): string {
     .join('\n');
 }
 
+export function generatePlatformIoIni(baudRate = 115200): string {
+  return `; Feedback Loop Studio — PlatformIO Build & Flash Configuration (STM32F405RGT6)
+; Place pid_stm32f405.cpp inside src/ and run:
+;   pio run -t upload
+;
+; Hardware Pinout (STM32F405RGT6 LQFP64):
+;   PA0 -> ADC1_IN0  (Analog sensor feedback y, 0..3.3V, 12-bit)
+;   PA8 -> TIM1_CH1  (20.0 kHz PWM actuator output u, AF1)
+;   PA2 -> USART2_TX (COBS + CRC-16 telemetry @ ${baudRate} bps, AF7)
+;   PA3 -> USART2_RX (COBS + CRC-16 commands @ ${baudRate} bps, AF7)
+
+[env:stm32f405_hil]
+platform = ststm32
+board = genericSTM32F405RG
+framework = stm32cube
+upload_protocol = stlink
+monitor_speed = ${baudRate}
+build_unflags = -std=gnu++11 -std=gnu++14
+build_flags =
+  -std=gnu++17
+  -O2
+  -Wall
+  -Wextra
+  -DSTM32F405xx
+  -DHSE_VALUE=8000000U
+  -mfpu=fpv4-sp-d16
+  -mfloat-abi=hard
+`;
+}
+
 export function generateStm32CppCode(ctx: CppCodegenContext): string {
   const kp = ctx.kp;
   const ki = ctx.ki;
   const kd = ctx.kd;
   const ts = Math.max(0.0001, ctx.ts ?? 0.001);
   const baudRate = ctx.baudRate ?? 115200;
-  const uMin = ctx.uMin ?? -12.0;
-  const uMax = ctx.uMax ?? 12.0;
+  const rawMin = ctx.uMin ?? -12.0;
+  const rawMax = ctx.uMax ?? 12.0;
+  const uMin = Math.min(rawMin, rawMax);
+  const uMax = Math.max(uMin + 0.01, rawMax);
+  const uSpan = uMax - uMin;
   const sensorGain = ctx.sensorGain ?? 1.0;
   const ffGain = ctx.ffGain ?? 0.0;
   const filterN = Math.max(5.0, ctx.filterN ?? 80.0);
@@ -1335,21 +1368,32 @@ export function generateStm32CppCode(ctx: CppCodegenContext): string {
 
   const fwdBiquadEntries = formatBiquadTable(fwdComps);
   const fbBiquadEntries = formatBiquadTable(fbComps);
-  const arrPeriod = Math.max(99, Math.round((84000000 * ts) / 84) - 1);
+  // TIM2 on APB1 (PCLK1 = 42 MHz -> TIM2CLK = 84 MHz). Prescaler = 83 -> 1.0 MHz tick.
+  const arrPeriod = Math.max(99, Math.round(1_000_000 * ts) - 1);
+  const uartTxTimeoutMs = Math.max(10, Math.ceil(400_000 / Math.max(1200, baudRate)) + 5);
 
   return `/**
- * Feedback Loop Studio — Production STM32F405 HAL HIL Firmware (C++17)
+ * Feedback Loop Studio — Production STM32F405RGT6 HAL HIL Firmware (C++17)
  * Project     : ${ctx.projectFilename ?? 'Quad_Motor_HIL.csd'}${ctx.isMultiLoop ? ' (Multi-Loop / Feedforward)' : ''}
+ * Target MCU  : STM32F405RGT6 (Cortex-M4F @ 168 MHz, FPU fpv4-sp-d16)
  * Plant G(s)  : ${plantStr}
  * Loop  T(s)  : ${clStr}
- * Control ISR : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s), Telemetry TX: 100 Hz, UART2 @ ${baudRate} bps
+ * Control ISR : ${(1.0 / ts).toFixed(0)} Hz (Ts = ${ts.toFixed(4)} s, TIM2 @ 84 MHz), Telemetry TX: 100 Hz, UART2 @ ${baudRate} bps
  * Gains       : Kp = ${kp.toFixed(3)}, Ki = ${ki.toFixed(3)}, Kd = ${kd.toFixed(3)}, N = ${filterN.toFixed(1)} rad/s, b = ${weightB.toFixed(2)}, c = ${weightC.toFixed(2)}
  * Tustin IIR  : b = [${num.map((v) => v.toFixed(6)).join(', ')}], a = [${den.map((v) => v.toFixed(6)).join(', ')}]
  * Compensators: ${fwdComps.length} Forward Biquad(s), ${fbComps.length} Feedback Biquad(s)
  * Wire Codec  : COBS (0x00 delimiter) + CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)
  *
- * CubeMX note: Compiles standalone out-of-the-box with 168 MHz PLL + GPIO init.
- * If integrating into an existing CubeMX project, compile with -DHIL_EXTERNAL_PERIPH_INIT.
+ * Hardware Pinout (STM32F405xx LQFP64):
+ *   PA0 -> ADC1_IN0  (Analog sensor feedback y, 0..3.3V, 12-bit, ADCCLK = 21 MHz <= 36 MHz spec)
+ *   PA8 -> TIM1_CH1  (AF1, 20.0 kHz PWM actuator u @ 168 MHz TIM1CLK, ARR = 8399)
+ *   PA2 -> USART2_TX (AF7, ${baudRate} bps 8N1)
+ *   PA3 -> USART2_RX (AF7, ${baudRate} bps 8N1, pull-up enabled)
+ *
+ * Build flags : -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard -std=c++17 -DSTM32F405xx -DHSE_VALUE=8000000U
+ * CubeMX note : Compiles standalone out-of-the-box (includes SysTick_Handler, 168 MHz PLL + HSI fallback, GPIO, NVIC, IRQs).
+ *               If integrating into an existing CubeMX project, compile with -DHIL_EXTERNAL_PERIPH_INIT and call
+ *               hil_control_isr_step() from TIM2 update callback + hil_service_telemetry_tx() in the main loop.
  */
 #include "stm32f4xx_hal.h"
 #include <algorithm>
@@ -1491,17 +1535,18 @@ static inline uint16_t cobs_encode(const uint8_t* in, uint16_t len, uint8_t* out
   return write_idx;
 }
 
-static inline uint16_t cobs_decode(const uint8_t* in, uint16_t len, uint8_t* out) noexcept {
+static inline uint16_t cobs_decode(const uint8_t* in, uint16_t len, uint8_t* out, uint16_t out_cap) noexcept {
   uint16_t read_idx = 0, write_idx = 0;
   while (read_idx < len) {
     const uint8_t code = in[read_idx++];
-    if (code == 0) return 0;
-    for (uint8_t i = 1; i < code; ++i) {
-      if (read_idx >= len || in[read_idx] == 0) return 0;
+    if (code == 0u) return 0u;
+    for (uint8_t i = 1u; i < code; ++i) {
+      if (read_idx >= len || in[read_idx] == 0u || write_idx >= out_cap) return 0u;
       out[write_idx++] = in[read_idx++];
     }
     if (code < 0xFFu && read_idx < len) {
-      out[write_idx++] = 0;
+      if (write_idx >= out_cap) return 0u;
+      out[write_idx++] = 0u;
     }
   }
   return write_idx;
@@ -1542,18 +1587,18 @@ static inline uint16_t read_u16_le(const uint8_t* src) noexcept {
 constexpr uint8_t HIL_MSG_TELEMETRY = 0x01u;
 constexpr uint8_t HIL_MSG_COMMAND   = 0x02u;
 
-static DiscretePidController g_controller({
-  .kp = ${kp.toFixed(4)}f,
-  .ki = ${ki.toFixed(4)}f,
-  .kd = ${kd.toFixed(4)}f,
-  .filter_n = ${filterN.toFixed(2)}f,
-  .ts = ${ts.toFixed(5)}f,
-  .ff_gain = ${ffGain.toFixed(4)}f,
-  .sensor_gain = ${sensorGain.toFixed(4)}f,
-  .weight_b = ${weightB.toFixed(4)}f,
-  .weight_c = ${weightC.toFixed(4)}f,
-  .out_min = ${uMin.toFixed(3)}f,
-  .out_max = ${uMax.toFixed(3)}f
+static DiscretePidController g_controller(ControlConfig{
+  ${kp.toFixed(4)}f,   // kp
+  ${ki.toFixed(4)}f,   // ki
+  ${kd.toFixed(4)}f,   // kd
+  ${filterN.toFixed(2)}f,  // filter_n
+  ${ts.toFixed(5)}f,   // ts
+  ${ffGain.toFixed(4)}f,   // ff_gain
+  ${sensorGain.toFixed(4)}f, // sensor_gain
+  ${weightB.toFixed(4)}f,  // weight_b
+  ${weightC.toFixed(4)}f,  // weight_c
+  ${uMin.toFixed(3)}f,  // out_min
+  ${uMax.toFixed(3)}f   // out_max
 });
 
 static BiquadFilter g_fwd_compensators[] = {
@@ -1599,6 +1644,7 @@ static feedback_loop::TelemetrySnapshot g_tx_snapshot = {};
 static uint8_t g_uart_rx_byte = 0u;
 static uint8_t g_uart_rx_buf[64] = {};
 static uint16_t g_uart_rx_len = 0u;
+static uint8_t g_uart_tx_buf[36] = {};
 
 static void hil_handle_rx_frame(const uint8_t* raw, uint16_t len) noexcept {
   // Expected HIL_MSG_COMMAND payload length = 24 bytes
@@ -1638,8 +1684,9 @@ extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef* huart) {
   if (huart->Instance == huart2.Instance) {
     if (g_uart_rx_byte == 0x00u) {
       if (g_uart_rx_len > 0u) {
-        uint8_t decoded[48] = {};
-        const uint16_t dlen = feedback_loop::cobs_decode(g_uart_rx_buf, g_uart_rx_len, decoded);
+        uint8_t decoded[64] = {};
+        const uint16_t dlen = feedback_loop::cobs_decode(
+            g_uart_rx_buf, g_uart_rx_len, decoded, static_cast<uint16_t>(sizeof(decoded)));
         if (dlen > 0u) hil_handle_rx_frame(decoded, dlen);
         g_uart_rx_len = 0u;
       }
@@ -1676,63 +1723,82 @@ static void hil_send_telemetry(const feedback_loop::TelemetrySnapshot& snap) noe
   const uint16_t crc = feedback_loop::crc16_ccitt(raw, 25u);
   feedback_loop::write_u16_le(&raw[25], crc);
 
-  uint8_t encoded[36] = {};
-  const uint16_t enc_len = feedback_loop::cobs_encode(raw, 27u, encoded);
-  HAL_UART_Transmit(&huart2, encoded, enc_len, 5u);
+  const uint16_t enc_len = feedback_loop::cobs_encode(raw, 27u, g_uart_tx_buf);
+#ifndef HIL_EXTERNAL_PERIPH_INIT
+  // Mask only USART2 IRQ (~1 us) during HAL_UART_Transmit_IT setup so RX callback cannot collide on huart2.Lock;
+  // TIM2 control ISR (priority 0) remains unmasked and deterministic.
+  if (huart2.gState == HAL_UART_STATE_READY) {
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    __DSB();
+    __ISB();
+    HAL_UART_Transmit_IT(&huart2, g_uart_tx_buf, enc_len);
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+  }
+#else
+  HAL_UART_Transmit(&huart2, g_uart_tx_buf, enc_len, ${uartTxTimeoutMs}u);
+#endif
 }
 
-extern "C" void TIM2_IRQHandler(void) {
-  if (__HAL_TIM_GET_FLAG(&htim2, TIM_FLAG_UPDATE) != RESET &&
-      __HAL_TIM_GET_IT_SOURCE(&htim2, TIM_IT_UPDATE) != RESET) {
-    __HAL_TIM_CLEAR_IT(&htim2, TIM_IT_UPDATE);
-    const uint32_t cyc_start = DWT->CYCCNT;
-    static uint16_t seq = 0u;
+void hil_control_isr_step(void) noexcept {
+  const uint32_t cyc_start = DWT->CYCCNT;
+  static uint16_t seq = 0u;
 
-    const uint32_t adc_raw = HAL_ADC_GetValue(&hadc1);
-    const float y_adc = (static_cast<float>(adc_raw) * 3.3f) / 4095.0f;
+  // Trigger fresh single 12-bit ADC1 conversion on PA0 (28+12 cycles @ 21 MHz = ~1.9 us), avoiding OVR freeze
+  __HAL_ADC_CLEAR_FLAG(&hadc1, ADC_FLAG_EOC | ADC_FLAG_OVR | ADC_FLAG_STRT);
+  hadc1.Instance->CR2 |= ADC_CR2_SWSTART;
+  uint32_t adc_wait = 4000u;
+  while ((__HAL_ADC_GET_FLAG(&hadc1, ADC_FLAG_EOC) == RESET) && (adc_wait-- > 0u)) {
+  }
+  const uint32_t adc_raw = (__HAL_ADC_GET_FLAG(&hadc1, ADC_FLAG_EOC) != RESET)
+                               ? HAL_ADC_GetValue(&hadc1)
+                               : 0u;
+  const float y_adc = (static_cast<float>(adc_raw) * 3.3f) / 4095.0f;
 
-    float err = 0.0f;
-    float u_cmd = 0.0f;
-    if (g_run_enable) {
-      float y_fb = y_adc * feedback_loop::g_controller.sensor_gain();
-      for (uint32_t i = 0u; i < feedback_loop::kNumFbCompensators; ++i) {
-        y_fb = feedback_loop::g_fb_compensators[i].process(y_fb);
-      }
-      u_cmd = feedback_loop::g_controller.step_feedback(g_setpoint_r, y_fb, &err);
-      for (uint32_t i = 0u; i < feedback_loop::kNumFwdCompensators; ++i) {
-        u_cmd = feedback_loop::g_fwd_compensators[i].process(u_cmd);
-      }
-      const float u_clamped = std::clamp(u_cmd, ${uMin.toFixed(3)}f, ${uMax.toFixed(3)}f);
-      feedback_loop::g_controller.enforce_post_filter_antiwindup(u_cmd, u_clamped, err);
-      u_cmd = u_clamped;
+  float err = 0.0f;
+  float u_cmd = 0.0f;
+  if (g_run_enable) {
+    float y_fb = y_adc * feedback_loop::g_controller.sensor_gain();
+    for (uint32_t i = 0u; i < feedback_loop::kNumFbCompensators; ++i) {
+      y_fb = feedback_loop::g_fb_compensators[i].process(y_fb);
     }
-    g_last_control_u = u_cmd;
-
-    const float u_span = ${Math.max(0.01, uMax - uMin).toFixed(3)}f;
-    const float norm = std::clamp((u_cmd - (${uMin.toFixed(3)}f)) / u_span, 0.0f, 1.0f);
-    const uint32_t arr = __HAL_TIM_GET_AUTORELOAD(&htim1);
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, static_cast<uint32_t>(norm * static_cast<float>(arr)));
-
-    const uint32_t cyc_elapsed = DWT->CYCCNT - cyc_start;
-    const uint16_t jitter_us = static_cast<uint16_t>(cyc_elapsed / (SystemCoreClock / 1000000u));
-
-    if (!g_tx_ready) {
-      g_tx_snapshot.seq = ++seq;
-      g_tx_snapshot.t_ms = HAL_GetTick();
-      g_tx_snapshot.err = err;
-      g_tx_snapshot.u = u_cmd;
-      g_tx_snapshot.y = y_adc;
-      g_tx_snapshot.pwm_permille = static_cast<uint16_t>(norm * 1000.0f);
-      g_tx_snapshot.adc_mv = static_cast<uint16_t>(y_adc * 1000.0f);
-      g_tx_snapshot.jitter_us = jitter_us;
-      __DMB();
-      g_tx_ready = 1u;
+    u_cmd = feedback_loop::g_controller.step_feedback(g_setpoint_r, y_fb, &err);
+    for (uint32_t i = 0u; i < feedback_loop::kNumFwdCompensators; ++i) {
+      u_cmd = feedback_loop::g_fwd_compensators[i].process(u_cmd);
     }
+    const float u_clamped = std::clamp(u_cmd, ${uMin.toFixed(3)}f, ${uMax.toFixed(3)}f);
+    feedback_loop::g_controller.enforce_post_filter_antiwindup(u_cmd, u_clamped, err);
+    u_cmd = u_clamped;
+  }
+  g_last_control_u = u_cmd;
+
+  const float u_span = ${uSpan.toFixed(3)}f;
+  const float norm = std::clamp((u_cmd - (${uMin.toFixed(3)}f)) / u_span, 0.0f, 1.0f);
+  const uint32_t arr = __HAL_TIM_GET_AUTORELOAD(&htim1);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, static_cast<uint32_t>(norm * static_cast<float>(arr)));
+
+  const uint32_t cyc_elapsed = DWT->CYCCNT - cyc_start;
+  const uint32_t cycles_per_us = (SystemCoreClock >= 1000000u) ? (SystemCoreClock / 1000000u) : 168u;
+  const uint16_t jitter_us = static_cast<uint16_t>(cyc_elapsed / cycles_per_us);
+
+  if (!g_tx_ready) {
+    g_tx_snapshot.seq = ++seq;
+    g_tx_snapshot.t_ms = HAL_GetTick();
+    g_tx_snapshot.err = err;
+    g_tx_snapshot.u = u_cmd;
+    g_tx_snapshot.y = y_adc;
+    g_tx_snapshot.pwm_permille = static_cast<uint16_t>(norm * 1000.0f);
+    g_tx_snapshot.adc_mv = static_cast<uint16_t>(y_adc * 1000.0f);
+    g_tx_snapshot.jitter_us = jitter_us;
+    __DMB();
+    g_tx_ready = 1u;
   }
 }
 
 void hil_service_telemetry_tx(void) noexcept {
   static uint32_t last_tx_ms = 0u;
+  if (huart2.RxState == HAL_UART_STATE_READY) {
+    HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1u);
+  }
   if (g_tx_ready && (HAL_GetTick() - last_tx_ms) >= HIL_TX_PERIOD_MS) {
     last_tx_ms = HAL_GetTick();
     const uint32_t primask = __get_PRIMASK();
@@ -1747,28 +1813,61 @@ void hil_service_telemetry_tx(void) noexcept {
 }
 
 #ifndef HIL_EXTERNAL_PERIPH_INIT
+extern "C" void SysTick_Handler(void) { HAL_IncTick(); }
 extern "C" void USART2_IRQHandler(void) { HAL_UART_IRQHandler(&huart2); }
+
+extern "C" void TIM2_IRQHandler(void) {
+  if (__HAL_TIM_GET_FLAG(&htim2, TIM_FLAG_UPDATE) != RESET &&
+      __HAL_TIM_GET_IT_SOURCE(&htim2, TIM_IT_UPDATE) != RESET) {
+    __HAL_TIM_CLEAR_IT(&htim2, TIM_IT_UPDATE);
+    hil_control_isr_step();
+  }
+}
 
 static void SystemClock_Config(void) {
   RCC_OscInitTypeDef osc = {};
   RCC_ClkInitTypeDef clk = {};
   __HAL_RCC_PWR_CLK_ENABLE();
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+
   osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
   osc.HSEState = RCC_HSE_ON;
   osc.PLL.PLLState = RCC_PLL_ON;
   osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  osc.PLL.PLLM = 8u;
+#if defined(HSE_VALUE) && (HSE_VALUE == 25000000U)
+  osc.PLL.PLLM = 25u;
+#elif defined(HSE_VALUE) && (HSE_VALUE == 16000000U)
+  osc.PLL.PLLM = 16u;
+#elif defined(HSE_VALUE) && (HSE_VALUE == 12000000U)
+  osc.PLL.PLLM = 12u;
+#else
+  osc.PLL.PLLM = 8u;   // Standard 8 MHz HSE crystal -> 1 MHz VCO input
+#endif
   osc.PLL.PLLN = 336u;
-  osc.PLL.PLLP = RCC_PLLP_DIV2;
-  osc.PLL.PLLQ = 7u;
-  HAL_RCC_OscConfig(&osc);
+  osc.PLL.PLLP = RCC_PLLP_DIV2;  // 168 MHz SYSCLK
+  osc.PLL.PLLQ = 7u;             // 48 MHz USB/SDIO
+  if (HAL_RCC_OscConfig(&osc) != HAL_OK) {
+    // Fallback to internal 16 MHz HSI PLL -> 168 MHz if external crystal is absent
+    osc = {};
+    osc.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    osc.HSIState = RCC_HSI_ON;
+    osc.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    osc.PLL.PLLState = RCC_PLL_ON;
+    osc.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    osc.PLL.PLLM = 16u;
+    osc.PLL.PLLN = 336u;
+    osc.PLL.PLLP = RCC_PLLP_DIV2;
+    osc.PLL.PLLQ = 7u;
+    HAL_RCC_OscConfig(&osc);
+  }
 
   clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
   clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  clk.APB1CLKDivider = RCC_HCLK_DIV4;  // 42 MHz APB1 -> 84 MHz TIM2 clock
-  clk.APB2CLKDivider = RCC_HCLK_DIV2;  // 84 MHz APB2 -> 168/84 MHz TIM1 clock
+  clk.APB1CLKDivider = RCC_HCLK_DIV4;  // 42 MHz PCLK1 -> 84 MHz TIM2..TIM7 clock
+  clk.APB2CLKDivider = RCC_HCLK_DIV2;  // 84 MHz PCLK2 -> 168 MHz TIM1/TIM8 clock
   HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5);
+  SystemCoreClockUpdate();
 }
 
 static void init_gpio_pins(void) {
@@ -1778,12 +1877,12 @@ static void init_gpio_pins(void) {
   // PA2 (USART2_TX), PA3 (USART2_RX)
   gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
   gpio.Mode = GPIO_MODE_AF_PP;
-  gpio.Pull = GPIO_NOPULL;
+  gpio.Pull = GPIO_PULLUP;
   gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   gpio.Alternate = GPIO_AF7_USART2;
   HAL_GPIO_Init(GPIOA, &gpio);
 
-  // PA8 (TIM1_CH1 PWM output)
+  // PA8 (TIM1_CH1 PWM output, 20.0 kHz)
   gpio.Pin = GPIO_PIN_8;
   gpio.Mode = GPIO_MODE_AF_PP;
   gpio.Pull = GPIO_NOPULL;
@@ -1791,7 +1890,7 @@ static void init_gpio_pins(void) {
   gpio.Alternate = GPIO_AF1_TIM1;
   HAL_GPIO_Init(GPIOA, &gpio);
 
-  // PA0 (ADC1_IN0 analog sensor input)
+  // PA0 (ADC1_IN0 analog sensor input, 0..3.3V)
   gpio.Pin = GPIO_PIN_0;
   gpio.Mode = GPIO_MODE_ANALOG;
   gpio.Pull = GPIO_NOPULL;
@@ -1800,7 +1899,9 @@ static void init_gpio_pins(void) {
 
 static void init_peripherals(void) {
   HAL_Init();
+  __HAL_RCC_SYSCFG_CLK_ENABLE();
   SystemClock_Config();
+
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->CYCCNT = 0u;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
@@ -1818,29 +1919,72 @@ static void init_peripherals(void) {
   huart2.Init.Parity = UART_PARITY_NONE;
   huart2.Init.Mode = UART_MODE_TX_RX;
   huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
   HAL_UART_Init(&huart2);
   HAL_NVIC_SetPriority(USART2_IRQn, 1u, 0u);
   HAL_NVIC_EnableIRQ(USART2_IRQn);
 
   htim1.Instance = TIM1;
   htim1.Init.Prescaler = 0u;
-  htim1.Init.Period = 4199u;  // 20 kHz PWM @ 84 MHz APB2
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 8399u;  // 20.0 kHz PWM @ 168 MHz TIM1CLK (2 * PCLK2)
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0u;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
   HAL_TIM_PWM_Init(&htim1);
+
+  TIM_OC_InitTypeDef oc = {};
+  oc.OCMode = TIM_OCMODE_PWM1;
+  oc.Pulse = 0u;
+  oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+  oc.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+  oc.OCFastMode = TIM_OCFAST_DISABLE;
+  oc.OCIdleState = TIM_OCIDLESTATE_RESET;
+  oc.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+  HAL_TIM_PWM_ConfigChannel(&htim1, &oc, TIM_CHANNEL_1);
+
+  TIM_BreakDeadTimeConfigTypeDef bdtr = {};
+  bdtr.OffStateRunMode = TIM_OSSR_DISABLE;
+  bdtr.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  bdtr.LockLevel = TIM_LOCKLEVEL_OFF;
+  bdtr.DeadTime = 0u;
+  bdtr.BreakState = TIM_BREAK_DISABLE;
+  bdtr.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
+  bdtr.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
+  HAL_TIMEx_ConfigBreakDeadTime(&htim1, &bdtr);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
 
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;  // 84 / 4 = 21 MHz (<= 36 MHz spec)
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;  // Single-shot in TIM2 ISR prevents OVR freeze
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1u;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  HAL_ADC_Init(&hadc1);
+
+  ADC_ChannelConfTypeDef adc_ch = {};
+  adc_ch.Channel = ADC_CHANNEL_0;  // PA0
+  adc_ch.Rank = 1u;
+  adc_ch.SamplingTime = ADC_SAMPLETIME_28CYCLES;
+  HAL_ADC_ConfigChannel(&hadc1, &adc_ch);
+  HAL_ADC_Start(&hadc1);  // Wake up ADON and run warmup conversion BEFORE starting TIM2 ISR
+
   htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 83u;  // 1 MHz timer clock @ 84 MHz APB1
+  htim2.Init.Prescaler = 83u;  // 1.0 MHz timer clock @ 84 MHz APB1 TIM2CLK
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim2.Init.Period = ${arrPeriod}u;  // Exact Fs = ${(1.0 / ts).toFixed(0)} Hz control ISR
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   HAL_TIM_Base_Init(&htim2);
   HAL_NVIC_SetPriority(TIM2_IRQn, 0u, 0u);
   HAL_NVIC_EnableIRQ(TIM2_IRQn);
   HAL_TIM_Base_Start_IT(&htim2);
-
-  hadc1.Instance = ADC1;
-  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
-  hadc1.Init.ContinuousConvMode = ENABLE;
-  HAL_ADC_Init(&hadc1);
-  HAL_ADC_Start(&hadc1);
 }
 
 int main(void) {

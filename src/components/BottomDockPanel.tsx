@@ -45,6 +45,7 @@ interface BottomDockPanelProps {
   analysis: StabilityAnalysis;
   generatedCppCode: string;
   onDownloadCpp: () => void;
+  onDownloadPlatformIo?: () => void;
 }
 
 const TABS: {
@@ -77,6 +78,7 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
   analysis,
   generatedCppCode,
   onDownloadCpp,
+  onDownloadPlatformIo,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -442,13 +444,13 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
 
           {activeTab === 'codegen' && (
             <div className="flex flex-col h-full">
-              <div className="flex items-center justify-between mb-1.5 shrink-0">
-                <div className="flex items-center gap-2 text-[11.5px]">
+              <div className="flex items-center justify-between mb-1.5 shrink-0 gap-2 flex-wrap">
+                <div className="flex items-center gap-2 text-[11.5px] flex-wrap">
                   <span className="px-2 py-0.5 rounded-[4px] bg-[#EBF3FC] border border-[#B3D6F2] text-[#0078D4] font-semibold">
-                    STM32F405 HAL C++17 Firmware
+                    STM32F405RGT6 HAL C++17
                   </span>
-                  <span className="text-[#616161]">
-                    Graph-compiled Discrete Tustin Controller &amp; Anti-Windup
+                  <span className="text-[#616161] font-mono-code text-[10.5px]">
+                    PA0: ADC1_IN0 | PA8: TIM1_CH1 20kHz | PA2/PA3: USART2
                   </span>
                 </div>
 
@@ -470,6 +472,16 @@ export const BottomDockPanel: React.FC<BottomDockPanelProps> = ({
                       </>
                     )}
                   </button>
+                  {onDownloadPlatformIo && (
+                    <button
+                      type="button"
+                      onClick={onDownloadPlatformIo}
+                      className="h-[24px] px-2 rounded-[4px] border border-[#D1D1D1] bg-white hover:bg-[#F3F3F3] text-[#242424] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                    >
+                      <ArrowDownload16Regular className="w-3.5 h-3.5 text-[#107C10]" />
+                      <span>platformio.ini</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onDownloadCpp}

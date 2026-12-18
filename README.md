@@ -121,7 +121,10 @@ General topological signal-flow compiler supporting **20 built-in presets**—in
 │   ├── App.tsx                                   # IDE state, undo history stack, I/O & solver orchestration
 │   ├── index.css                                 # Tailwind CSS v4 + Fluent UI 2 design tokens
 │   └── main.tsx                                  # React entry point
-├── server.ts                                     # Express HTTP server, Vite dev middleware & /api/copilot agent
+├── scripts/
+│   └── verify-setup.mjs                          # Preflight, dependency, bundle & live /api/health probe
+├── install.sh                                    # Automated installer, logger & readiness verifier
+├── server.ts                                     # Express HTTP server, Vite middleware, /api/health & /api/ai-chat
 ├── index.html                                    # Root HTML shell & metadata
 ├── metadata.json                                 # App manifest & capabilities
 ├── package.json                                  # Scripts and dependencies
@@ -144,7 +147,7 @@ flowchart LR
     ODE["Hybrid Time-Domain & Robustness Solver<br/>(RK45 / RK4 / Tustin / Euler + ±20% Sweep)"]
     CODEGEN["STM32F405 C++17 HAL Generator<br/>(DiscretePidController, Anti-Windup & TIM2 ISR)"]
     HIL["WebSerial USB-CDC / STM32 HIL Bridge<br/>(COBS + CRC-16/CCITT-FALSE Telemetry)"]
-    API["Express Agent (/api/copilot)<br/>(Knowledge Graph + Symbolic Synthesis Tools)"]
+    API["Express Agent (/api/ai-chat & /api/health)<br/>(Knowledge Graph + Symbolic Synthesis Tools)"]
 
     SIMULINK -->|Unpack & Audit| IMPORTER
     IMPORTER -->|Blocks, Wires & Resolved Vars| UI
@@ -170,7 +173,7 @@ flowchart LR
 | **Numerical & Control Engine** | Custom TypeScript RK45/RK4/Tustin/Euler Hybrid ODE Solver, Durand-Kerner Root Solver, Evans Root Locus, Padé Approximator, CARE Riccati LQR, Faddeev-LeVerrier State-Space |
 | **Simulink Import & Archive I/O** | `jszip` OPC `.slx` unpacker, Pure TypeScript XML/MDL tree parser, Safe AST/Recursive MATLAB Expression Evaluator |
 | **Data & Schematic Visualization** | High-DPI Vector SVG Charts (Cursors, Baseline, ±20% Band, Expanded Inspector) + Canvas PNG Exporter (`HTMLCanvasElement`) |
-| **Backend & AI Integration** | Node.js, Express 4, `@google/genai` (server-side `/api/copilot` tool-calling control architect) |
+| **Backend & AI Integration** | Node.js `>= 22.18`, Express 4, `@google/genai` (server-side `/api/ai-chat` tool-calling control architect + `/api/health`) |
 | **Hardware & Target Export** | Browser WebSerial API (`navigator.serial`), COBS + CRC-16/CCITT-FALSE HIL Protocol, STM32F405 HAL C++17 Firmware Export |
 
 ---
@@ -178,50 +181,47 @@ flowchart LR
 ## How to Build
 
 ### Prerequisites
-- **Node.js** `>= 20.x` (or **Bun** `>= 1.1`)
+- **Node.js** `>= 22.18.0` (supports native `node server.ts` in production; Node `>= 20.x` works in dev via `tsx`)
+- **npm** `>= 10.x` (or **Bun** `>= 1.1`)
 - A **Gemini API Key** (optional, required only for the AI Assistant conversational agent via `GEMINI_API_KEY`)
 
-### 1. Install Dependencies
+### One-Command Automated Setup & Readiness Verification
+Run the automated installer (`install.sh` or `npm run setup`), which checks Node/npm versions, bootstraps `.env`, installs dependencies, runs `postinstall` module verification, executes `npm run lint` + `npm run build`, and probes the live server on `/api/health` and `/` before reporting ready (full log saved to `install.log`):
 ```bash
-npm install
-# or
-bun install
+chmod +x install.sh
+./install.sh
 ```
 
-### 2. Configure Environment Variables
-Copy `.env.example` to `.env` and populate your runtime secrets:
-```bash
-cp .env.example .env
-```
-```env
-GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
-APP_URL="http://localhost:3000"
-```
-
-### 3. Run in Development Mode
-Starts the Express backend on port `3000` with Vite middleware mounted:
-```bash
-npm run dev
-```
-Open `http://localhost:3000` in a Chromium-based browser (recommended for WebSerial HIL support).
-
-### 4. Type-Check & Production Build
-```bash
-# TypeScript static validation
-npm run lint
-
-# Build production client bundle to dist/
-npm run build
-
-# Start production Express server on port 3000
-npm start
-```
+### Manual Step-by-Step Build & Verification
+1. **Install Dependencies** (`postinstall` automatically verifies all runtime & build packages in `node_modules/`):
+   ```bash
+   npm install
+   ```
+2. **Configure Environment Variables**:
+   ```bash
+   cp .env.example .env
+   ```
+   ```env
+   GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+   APP_URL="http://localhost:3000"
+   ```
+3. **Run in Development Mode** (Express + Vite middleware on port `3000`):
+   ```bash
+   npm run dev
+   ```
+4. **Type-Check, Production Build & Full Readiness Probe**:
+   ```bash
+   npm run lint      # TypeScript validation (tsc --noEmit)
+   npm run build     # Production client bundle to dist/
+   npm run verify    # Verifies dist/, assets/, boots production server & checks HTTP 200 /api/health
+   npm start         # Starts production Express server (NODE_ENV=production node server.ts)
+   ```
 
 ---
 
 ## How to Deploy
 
-`Feedback Loop Studio` runs as a single full-stack Node.js server (`server.ts`) serving both the compiled Vite static bundle (`dist/`) and the `/api/copilot` Gemini proxy on port `3000` (or `process.env.PORT`).
+`Feedback Loop Studio` runs as a single full-stack Node.js server (`server.ts`) serving both the compiled Vite static bundle (`dist/`), `/api/health` readiness endpoint, and the `/api/ai-chat` Gemini proxy on port `3000` (or `process.env.PORT`).
 
 ### Option A: Docker / Google Cloud Run
 ```dockerfile
@@ -229,10 +229,11 @@ FROM node:22-slim
 WORKDIR /app
 
 COPY package.json bun.lock* ./
+COPY scripts ./scripts
 RUN npm ci
 
 COPY . .
-RUN npm run build
+RUN npm run build && node scripts/verify-setup.mjs --stage=build
 
 ENV NODE_ENV=production
 ENV PORT=3000

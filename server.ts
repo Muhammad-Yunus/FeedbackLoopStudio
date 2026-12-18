@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -501,10 +502,43 @@ async function generateContentWithRetry(
   throw lastErr;
 }
 
+function computeRuntimeReadiness() {
+  const isProd = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+  const distHtml = path.join(distPath, 'index.html');
+  const prodAssets = path.join(distPath, 'src/assets/images/avatar_engineer_1797262265734.jpg');
+  const srcAssets = path.resolve(__dirname, 'src/assets/images/avatar_engineer_1797262265734.jpg');
+
+  const distBundle = isProd ? fs.existsSync(distHtml) : fs.existsSync(path.resolve(__dirname, 'index.html'));
+  const staticAssets = isProd ? fs.existsSync(prodAssets) : fs.existsSync(srcAssets);
+  const geminiConfigured = Boolean(
+    process.env.GEMINI_API_KEY &&
+      process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY' &&
+      process.env.GEMINI_API_KEY !== 'YOUR_GEMINI_API_KEY'
+  );
+  const ready = distBundle && staticAssets;
+
+  return {
+    ready,
+    mode: isProd ? 'production' : 'development',
+    nodeVersion: process.version,
+    port: PORT,
+    uptimeSec: Math.round(process.uptime()),
+    hasGeminiKey: geminiConfigured,
+    checks: {
+      nodeRuntime: true,
+      distBundle,
+      staticAssets,
+      geminiConfigured,
+    },
+  };
+}
+
 app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+  const report = computeRuntimeReadiness();
+  res.status(report.ready ? 200 : 503).json({
+    status: report.ready ? 'ok' : 'degraded',
+    ...report,
   });
 });
 
@@ -589,24 +623,71 @@ app.post('/api/ai-chat', async (req, res) => {
 });
 
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const isProd = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+
+  console.log(`[startup] Booting Feedback Loop Studio (${isProd ? 'production' : 'development'}) on Node ${process.version}...`);
+
+  if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+    console.log('[startup] Vite dev middleware mounted cleanly.');
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(distIndexPath)) {
+      console.error(
+        `[startup] ERROR: Production bundle missing at ${distIndexPath}. Run "npm run build" or "./install.sh" first.`
+      );
+    }
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(distIndexPath)) {
+        res.status(503).json({
+          error: 'Production build not found. Run "npm run build" before starting in production mode.',
+        });
+        return;
+      }
+      res.sendFile(distIndexPath);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Feedback Loop Studio server running on http://localhost:${PORT}`);
+  const readiness = computeRuntimeReadiness();
+  console.log(
+    `[startup] Preflight: ready=${readiness.ready} distBundle=${readiness.checks.distBundle} staticAssets=${readiness.checks.staticAssets} geminiConfigured=${readiness.checks.geminiConfigured}`
+  );
+  if (!readiness.checks.geminiConfigured) {
+    console.warn('[startup] GEMINI_API_KEY not configured (AI Assistant disabled; CAD/ODE/Simulink/HIL features active).');
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[startup] Feedback Loop Studio READY on http://localhost:${PORT} (health: /api/health)`);
   });
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[startup] ERROR: Port ${PORT} is already in use. Set PORT=<free_port> or stop the existing process.`);
+    } else if (err.code === 'EACCES') {
+      console.error(`[startup] ERROR: Insufficient permissions to bind port ${PORT}.`);
+    } else {
+      console.error(`[startup] ERROR: Server failed to start: ${err.message}`);
+    }
+    process.exit(1);
+  });
+
+  const shutdown = (signal: string) => {
+    console.log(`[shutdown] Received ${signal}, closing HTTP server gracefully...`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[startup] Fatal initialization error:', err);
+  process.exit(1);
+});

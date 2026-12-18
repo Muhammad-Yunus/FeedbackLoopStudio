@@ -28,6 +28,7 @@ import {
   formatMarginDb,
   formatPhaseMargin,
   formatPoly,
+  generatePlatformIoIni,
   generateStm32CppCode,
   getBlockTransferFunction,
 } from './engine/controlMath';
@@ -154,166 +155,6 @@ function cloneBlocks(blocks: DiagramBlock[]): DiagramBlock[] {
 
 function cloneWires(wires: DiagramWire[]): DiagramWire[] {
   return wires.map((w) => ({ ...w }));
-}
-
-const VALID_SOLVERS = new Set<SolverMethod>(['RK45', 'RK4', 'Tustin', 'Euler']);
-const CATALOG_MAP = new Map<BlockKind, BlockCatalogItem>(
-  BLOCK_CATALOG.map((item) => [item.kind, item])
-);
-
-function sanitizeImportedProject(raw: unknown): {
-  ok: true;
-  blocks: DiagramBlock[];
-  wires: DiagramWire[];
-  skippedBlocks: number;
-  skippedWires: number;
-  solver?: SolverMethod;
-  simTime?: number;
-  projectFilename?: string;
-} | {
-  ok: false;
-  reason: string;
-} {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, reason: 'Root JSON must be an object.' };
-  }
-  const parsed = raw as Record<string, unknown>;
-  if (!Array.isArray(parsed.blocks) || !Array.isArray(parsed.wires)) {
-    return { ok: false, reason: 'Missing blocks[] or wires[] arrays.' };
-  }
-
-  const sanitizedBlocks: DiagramBlock[] = [];
-  const seenIds = new Set<string>();
-  let skippedBlocks = 0;
-
-  for (const item of parsed.blocks) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      skippedBlocks++;
-      continue;
-    }
-    const obj = item as Record<string, unknown>;
-    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
-    const kind = obj.kind as BlockKind;
-    const cat = CATALOG_MAP.get(kind);
-    if (!rawId || seenIds.has(rawId) || !cat) {
-      skippedBlocks++;
-      continue;
-    }
-    seenIds.add(rawId);
-    const isCircle = kind === 'summing_point';
-    const x = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : 160;
-    const y = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 160;
-    const width =
-      typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width >= 24
-        ? obj.width
-        : isCircle
-          ? 36
-          : 132;
-    const height =
-      typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height >= 24
-        ? obj.height
-        : isCircle
-          ? 36
-          : 64;
-    const title =
-      typeof obj.title === 'string' && obj.title.trim().length > 0
-        ? obj.title.trim().slice(0, 48)
-        : cat.defaultTitle;
-
-    sanitizedBlocks.push({
-      id: rawId,
-      kind,
-      title,
-      x,
-      y,
-      width,
-      height,
-      hasInPort: !SOURCE_KINDS.has(kind),
-      hasOutPort: !SINK_KINDS.has(kind),
-      hasMinusPort: isCircle,
-      params: sanitizeBlockParams(
-        kind,
-        obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
-          ? (obj.params as Record<string, unknown>)
-          : undefined,
-        cat.defaultParams
-      ),
-    });
-  }
-
-  if (parsed.blocks.length > 0 && sanitizedBlocks.length === 0) {
-    return { ok: false, reason: 'No recognized control blocks found in file.' };
-  }
-
-  const blockMap = new Map(sanitizedBlocks.map((b) => [b.id, b]));
-  const sanitizedWires: DiagramWire[] = [];
-  const seenWireIds = new Set<string>();
-  let skippedWires = 0;
-
-  for (let idx = 0; idx < parsed.wires.length; idx++) {
-    const item = parsed.wires[idx];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      skippedWires++;
-      continue;
-    }
-    const w = item as Record<string, unknown>;
-    const fromBlockId = typeof w.fromBlockId === 'string' ? w.fromBlockId.trim() : '';
-    const toBlockId = typeof w.toBlockId === 'string' ? w.toBlockId.trim() : '';
-    const fromB = blockMap.get(fromBlockId);
-    const toB = blockMap.get(toBlockId);
-    if (!fromB || !toB || fromBlockId === toBlockId || !fromB.hasOutPort || !toB.hasInPort) {
-      skippedWires++;
-      continue;
-    }
-    let wireId = typeof w.id === 'string' && w.id.trim() ? w.id.trim() : `w-${idx + 1}`;
-    if (seenWireIds.has(wireId)) {
-      wireId = `${wireId}-${idx + 1}`;
-    }
-    seenWireIds.add(wireId);
-    const toPort = toB.kind === 'summing_point' && w.toPort === 'minus' ? 'minus' : 'in';
-    const bp =
-      w.branchPoint &&
-      typeof w.branchPoint === 'object' &&
-      !Array.isArray(w.branchPoint) &&
-      typeof (w.branchPoint as Record<string, unknown>).x === 'number' &&
-      typeof (w.branchPoint as Record<string, unknown>).y === 'number' &&
-      Number.isFinite((w.branchPoint as Record<string, unknown>).x) &&
-      Number.isFinite((w.branchPoint as Record<string, unknown>).y)
-        ? {
-            x: (w.branchPoint as { x: number; y: number }).x,
-            y: (w.branchPoint as { x: number; y: number }).y,
-          }
-        : undefined;
-
-    sanitizedWires.push({
-      id: wireId,
-      fromBlockId,
-      fromPort: 'out',
-      toBlockId,
-      toPort,
-      label: typeof w.label === 'string' ? w.label.slice(0, 24) : undefined,
-      branchPoint: bp,
-    });
-  }
-
-  return {
-    ok: true,
-    blocks: sanitizedBlocks,
-    wires: sanitizedWires,
-    skippedBlocks,
-    skippedWires,
-    solver: VALID_SOLVERS.has(parsed.solver as SolverMethod)
-      ? (parsed.solver as SolverMethod)
-      : undefined,
-    simTime:
-      typeof parsed.simTime === 'number' && Number.isFinite(parsed.simTime)
-        ? Math.max(1, Math.min(20, parsed.simTime))
-        : undefined,
-    projectFilename:
-      typeof parsed.projectFilename === 'string' && parsed.projectFilename.trim()
-        ? parsed.projectFilename.trim().slice(0, 64)
-        : undefined,
-  };
 }
 
 const VALID_SOLVERS = new Set<SolverMethod>(['RK45', 'RK4', 'Tustin', 'Euler']);
@@ -642,7 +483,6 @@ export default function App() {
   const [aiActiveToolStatus, setAiActiveToolStatus] = useState<string | null>(null);
   const aiApiHistoryRef = useRef<GeminiContent[]>([]);
   const diagramMutationEpochRef = useRef<number>(0);
-  const nextIdSeqRef = useRef<number>(1);
   const nextIdSeqRef = useRef<number>(1);
   const sendHilRef = useRef<
     ((runEnable: boolean, resetIntegrator?: boolean, overrideGains?: { kp: number; ki: number; kd: number }) => Promise<void>) | null
@@ -1961,10 +1801,6 @@ export default function App() {
         setIsSimulating(false);
         return;
       }
-      if (analysis.stepData.length === 0) {
-        setIsSimulating(false);
-        return;
-      }
       const sampleIdx = Math.min(
         analysis.stepData.length - 1,
         Math.floor((tick / totalTicks) * (analysis.stepData.length - 1))
@@ -2324,6 +2160,9 @@ export default function App() {
         }}
         onAutoTune={handleAutoTune}
         onDownloadCpp={() => downloadTextFile('pid_stm32f405.cpp', generatedCppCode)}
+        onDownloadPlatformIo={() =>
+          downloadTextFile('platformio.ini', generatePlatformIoIni(baudRate))
+        }
         onOpenCodegenTab={() => {
           setDockState('normal');
           setBottomTab('codegen');
@@ -2495,6 +2334,9 @@ export default function App() {
             analysis={analysis}
             generatedCppCode={generatedCppCode}
             onDownloadCpp={() => downloadTextFile('pid_stm32f405.cpp', generatedCppCode)}
+            onDownloadPlatformIo={() =>
+              downloadTextFile('platformio.ini', generatePlatformIoIni(baudRate))
+            }
           />
         </main>
 
